@@ -338,7 +338,7 @@ class LoggerApp:
         ttk.Button(row, text="Open", width=5, command=self.open_data_folder).pack(side="left", padx=(6, 0))
 
         ttk.Separator(c).grid(row=3, column=0, columnspan=2, sticky="ew", pady=(6, 8))
-        tk.Label(c, text="Turbine geometry  (footprint receiver only)", bg=CARD, fg=FG, font=self.F["body"]).grid(row=4, column=0, columnspan=2, sticky="w", pady=(0, 4))
+        tk.Label(c, text="Turbine geometry  (optional, footprint only)", bg=CARD, fg=FG, font=self.F["body"]).grid(row=4, column=0, columnspan=2, sticky="w", pady=(0, 4))
         geo = tk.Frame(c, bg=CARD)
         geo.grid(row=6, column=0, columnspan=2, sticky="ew")
         self.geo = {}

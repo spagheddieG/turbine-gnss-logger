@@ -142,5 +142,38 @@ class Report(unittest.TestCase):
             self.assertEqual([n for _, n in integ["gaps"]], [3])
 
 
+class NoTurbineMeasurements(unittest.TestCase):
+    def _run(self, geometry):
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        p = simulator.write_demo(d, minutes=10, baseline_minutes=4, geometry=geometry)
+        with open(p["site"]) as fh:
+            site = json.load(fh)
+        out = report.run(p["footprint"], p["reference"], site, os.path.join(d, "report"), p["baseline_footprint"],
+                         p["baseline_reference"], formats=("html",), progress=lambda m: None)
+        with open(out["metrics"]) as fh:
+            return json.load(fh), open(out["html"], encoding="utf-8").read()
+
+    def test_blind_mode_finds_the_affected_signals(self):
+        m, html = self._run("none")
+        f, r, s = m["footprint"], m["reference"], m["search"]
+        self.assertIsNone(m["geometry"]["source"])
+        self.assertTrue(s["detected"])
+        self.assertAlmostEqual(s["f_med"], 0.65, delta=0.05)      # simulator's blade-passing rate
+        self.assertLess(abs((s["az"] - 180 + 180) % 360 - 180), 40)  # simulator's turbine is due south
+        self.assertEqual(m["baseline_search_hits"], 0)             # control: nothing flagged away from the turbine
+        self.assertGreater(f["rotor_fraction"], 0.03)
+        self.assertGreater(f["slipcount_rotor_L1"] + f["slipcount_rotor_L2"], 3 * (r["slipcount_rotor_L1"] + r["slipcount_rotor_L2"]))
+        self.assertGreater(f["mp_rotor_L1"], 1.4 * r["mp_rotor_L1"])
+        self.assertIn("No turbine measurements were taken", html)
+        self.assertNotIn("behind the rotor", html)
+
+    def test_geometry_from_coordinates(self):
+        m, _ = self._run("coordinates")
+        self.assertEqual(m["geometry"]["source"], "coordinates")
+        self.assertAlmostEqual(m["geometry"]["distance_m"], 80, delta=3)
+        self.assertLess(abs((m["geometry"]["bearing_deg"] - 180 + 180) % 360 - 180), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

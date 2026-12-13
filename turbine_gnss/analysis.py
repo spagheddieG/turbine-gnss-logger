@@ -191,7 +191,7 @@ def multipath(ds, slip):
     raw = ds.raw
     ok = (raw["band"] >= 0) & ((raw["trk"] & 3) == 3)
     sk = raw["gnss"].astype(np.int32) * 256 + raw["sv"]
-    out = dict(tk=[], mp1=[], mp2=[], az=[], el=[])
+    out = dict(tk=[], mp1=[], mp2=[], az=[], el=[], key=[])
     for k in np.unique(sk[ok]):
         rows = []
         for b in (0, 1):
@@ -224,7 +224,7 @@ def multipath(ds, slip):
         long_enough = (n * ds.dt_ms >= 30000)[arc]
         mp1 = mp1 - (np.bincount(arc, mp1) / n)[arc]
         mp2 = mp2 - (np.bincount(arc, mp2) / n)[arc]
-        for name, v in (("tk", t), ("mp1", mp1), ("mp2", mp2), ("az", raw["az"][i1]), ("el", raw["el"][i1])):
+        for name, v in (("tk", t), ("mp1", mp1), ("mp2", mp2), ("az", raw["az"][i1]), ("el", raw["el"][i1]), ("key", np.full(len(t), k))):
             out[name].append(v[long_enough])
     return {k: (np.concatenate(v) if v else np.zeros(0)) for k, v in out.items()}
 
@@ -238,8 +238,11 @@ def _mean(x):
     return float(np.mean(x)) if len(x) else float("nan")
 
 
-def metrics(ds, turbine=None, ref_llh=None):
-    """All template metrics for one (already trimmed) dataset. Also returns arrays the figures need."""
+def metrics(ds, turbine=None, ref_llh=None, affected=None):
+    """All template metrics for one (already trimmed) dataset. Also returns arrays the figures need.
+
+    The "rotor" subset is geometric when a turbine is given. Without one, `affected(sat_keys, tk)` may
+    supply a data-defined subset instead (see blade_search); the tower subset is then empty."""
     raw, pvt = ds.raw, ds.pvt
     sky = (raw["band"] >= 0) & ~(raw["el"] < MIN_EL)
     n_ep = max(1, len(ds.epochs))
@@ -249,6 +252,10 @@ def metrics(ds, turbine=None, ref_llh=None):
     if turbine is not None:
         rotor, tower = turbine.masks(np.nan_to_num(raw["az"]), np.nan_to_num(raw["el"], nan=-1))
         mrot, _ = turbine.masks(np.nan_to_num(mp["az"]), np.nan_to_num(mp["el"], nan=-1))
+    elif affected is not None:
+        rotor = affected(raw["gnss"].astype(np.int32) * 256 + raw["sv"], raw["tk"])
+        tower = np.zeros(len(raw["tk"]), bool)
+        mrot = affected(mp["key"], mp["tk"])
     else:
         rotor = tower = np.zeros(len(raw["tk"]), bool)
         mrot = np.zeros(len(mp["tk"]), bool)
@@ -297,42 +304,136 @@ def welch(x, fs, nperseg=1024):
     return np.fft.rfftfreq(nperseg, 1 / fs), p
 
 
-def blade_analysis(fp, rf, arr_fp, fbp_log=None):
-    """C/N0 modulation for the satellite that spent longest behind the rotor (clear of the tower)."""
-    raw = fp.raw
-    sel = arr_fp["sky"] & arr_fp["rotor"] & ~arr_fp["tower"] & (raw["band"] == 0)
-    if sel.sum() < 300:
-        return None
-    key = (raw["gnss"].astype(np.int64) << 16) | (raw["sv"].astype(np.int64) << 8) | raw["sig"]
-    ks, n = np.unique(key[sel], return_counts=True)
-    k = ks[np.argmax(n)]
-    i = np.flatnonzero(sel & (key == k))
-    i = i[np.argsort(raw["tk"][i], kind="stable")]
-    t = raw["tk"][i]
-    brk = np.flatnonzero(np.diff(t) > fp.dt_ms)
-    starts, ends = np.r_[0, brk + 1], np.r_[brk + 1, len(t)]
-    j = np.argmax(ends - starts)
-    i = i[starts[j]:ends[j]]
-    t, x = raw["tk"][i], raw["cno"][i]
-    r = rf.raw
-    rkey = (r["gnss"].astype(np.int64) << 16) | (r["sv"].astype(np.int64) << 8) | r["sig"]
-    ri = np.flatnonzero(rkey == k)
-    _, a, b = np.intersect1d(t, r["tk"][ri], return_indices=True)
-    xr_t, xr = t[a], r["cno"][ri][b]
+def _sat_series(ds, band=0):
+    """{sat key: (tk, cno, az, el)} for each satellite's main signal in a band, time sorted."""
+    raw = ds.raw
+    sel = (raw["band"] == band) & ~(raw["el"] < MIN_EL)
+    sk = raw["gnss"].astype(np.int32) * 256 + raw["sv"]
+    out = {}
+    for k in np.unique(sk[sel]):
+        i = np.flatnonzero(sel & (sk == k))
+        sigs, n = np.unique(raw["sig"][i], return_counts=True)
+        i = i[raw["sig"][i] == sigs[np.argmax(n)]]
+        i = i[np.argsort(raw["tk"][i], kind="stable")]
+        out[int(k)] = (raw["tk"][i], raw["cno"][i], raw["az"][i], raw["el"][i])
+    return out
+
+
+def blade_search(fp, rf, window_s=120.0, fmin=0.2, fmax=2.0, threshold=10.0):
+    """Look for blade-rate modulation without knowing anything about the turbine.
+
+    Every satellite's L1 C/N0 at the footprint receiver is cut into windows. A window is a hit when its
+    spectrum has a peak between fmin and fmax more than `threshold` times the median level and the
+    reference receiver, tracking the same satellite at the same time, has no such peak. Hits must then
+    agree on one frequency (within 20%) in at least three windows to count as a detection."""
     fs = fp.rate_hz
-    out = dict(sat=ubx.sat_name(raw["gnss"][i[0]], raw["sv"][i[0]]), minutes=float(n.max() / fs / 60), t=t, fp=x, rt=xr_t, rf=xr, fs=fs,
-               fbp_log=fbp_log, peak=None, ratio=None)
+    fmax = min(fmax, 0.96 * fs / 2)
+    wms, n = int(window_s * 1000), int(window_s * fs)
+    A, B = _sat_series(fp), _sat_series(rf)
+    out = dict(segments=[], detected=False, n_windows=0, n_hit=0, wms=wms, t_start=0, window_s=window_s, fs=fs, A=A, B=B, sats=[])
+    if not A or fmax <= fmin:
+        return out
+    t_start = out["t_start"] = int(min(v[0][0] for v in A.values()))
+    segs = out["segments"]
+    for k, (t, x, az, el) in A.items():
+        tr, xr = (B[k][0], B[k][1]) if k in B else (np.zeros(0, np.int64), np.zeros(0))
+        w = (t - t_start) // wms
+        for wi in np.unique(w):
+            j = np.flatnonzero(w == wi)
+            if len(j) < 0.9 * n:
+                continue
+            f, p = welch(x[j], fs, 256)
+            band = (f >= fmin) & (f <= fmax)
+            if band.sum() < 5:
+                continue
+            pk = int(np.argmax(np.where(band, p, 0)))
+            ratio = float(p[pk] / max(np.median(p[band]), 1e-3))
+            lo = t_start + int(wi) * wms
+            jr = np.flatnonzero((tr >= lo) & (tr < lo + wms))
+            ratio_ref = float("nan")
+            if len(jr) >= 0.9 * n:
+                _, pr = welch(xr[jr], fs, 256)
+                ratio_ref = float(pr[max(pk - 1, 0):pk + 2].max() / max(np.median(pr[band]), 1e-3))
+            a = np.radians(az[j])
+            segs.append(dict(key=k, wi=int(wi), t0=lo, t1=lo + wms, f=float(f[pk]), ratio=ratio, ratio_ref=ratio_ref,
+                             az=float(np.degrees(np.arctan2(np.nanmean(np.sin(a)), np.nanmean(np.cos(a)))) % 360), el=float(np.nanmean(el[j])),
+                             hit=bool(ratio > threshold and not ratio_ref > threshold / 2)))
+    out["n_windows"] = len(segs)
+    hits = [g for g in segs if g["hit"]]
+    if len(hits) >= 3:
+        f0 = float(np.median([g["f"] for g in hits]))
+        for g in hits:
+            g["hit"] = abs(g["f"] / f0 - 1) < 0.2
+        hits = [g for g in hits if g["hit"]]
+    if len(hits) < 3:
+        for g in segs:
+            g["hit"] = False
+        return out
+    fr = np.array([g["f"] for g in hits])
+    a = np.radians([g["az"] for g in hits])
+    el = np.array([g["el"] for g in hits])
+    out.update(detected=True, n_hit=len(hits), f_med=float(np.median(fr)), f_lo=float(fr.min()), f_hi=float(fr.max()),
+               rpm3=float(np.median(fr) * 20), az=float(np.degrees(np.arctan2(np.sin(a).mean(), np.cos(a).mean())) % 360),
+               el_lo=float(el.min()), el_hi=float(el.max()), minutes=len(hits) * window_s / 60,
+               sats=sorted({ubx.sat_name(g["key"] // 256, g["key"] % 256) for g in hits}))
+    return out
+
+
+def affected_fn(search):
+    """Mask function for metrics(): True for measurements in windows where blade-rate modulation was found."""
+    ids = np.array(sorted({g["key"] * 100000 + g["wi"] for g in search["segments"] if g["hit"]}), np.int64)
+    t_start, wms = search["t_start"], search["wms"]
+
+    def mask(keys, tk):
+        if not len(ids) or not len(tk):
+            return np.zeros(len(tk), bool)
+        return np.isin(np.asarray(keys, np.int64) * 100000 + (np.asarray(tk, np.int64) - t_start) // wms, ids)
+    return mask
+
+
+def blade_analysis(search, fbp_log=None):
+    """Time series and spectrum for the satellite with the longest run of modulated windows."""
+    hits = [g for g in search["segments"] if g["hit"]]
+    if not hits:
+        return None
+    keys, counts = np.unique([g["key"] for g in hits], return_counts=True)
+    k = int(keys[np.argmax(counts)])
+    mine = sorted((g for g in hits if g["key"] == k), key=lambda g: g["wi"])
+    runs, cur = [], [mine[0]]
+    for g in mine[1:]:
+        if g["wi"] == cur[-1]["wi"] + 1:
+            cur.append(g)
+        else:
+            runs.append(cur)
+            cur = [g]
+    runs.append(cur)
+    run = max(runs, key=len)
+    t0, t1 = run[0]["t0"], run[-1]["t1"]
+    fs = search["fs"]
+    t, x = search["A"][k][0], search["A"][k][1]
+    j = (t >= t0) & (t < t1)
+    t, x = t[j], x[j]
+    tr, xr = (search["B"][k][0], search["B"][k][1]) if k in search["B"] else (np.zeros(0, np.int64), np.zeros(0))
+    jr = (tr >= t0) & (tr < t1)
+    tr, xr = tr[jr], xr[jr]
+    out = dict(sat=ubx.sat_name(k // 256, k % 256), minutes=float(counts.max() * search["window_s"] / 60), t=t, fp=x, rt=tr, rf=xr, fs=fs,
+               fbp_log=fbp_log, fbp_data=search.get("f_med"), peak=None, ratio=None)
     if len(x) >= 256:
         out["f"], out["p_fp"] = welch(x, fs)
         if len(xr) >= 256:
             out["f_rf"], out["p_rf"] = welch(xr, fs)
         f, p = out["f"], out["p_fp"]
-        band = (f >= 0.2) & (f <= min(2.0, fs / 2))
+        band = (f >= 0.2) & (f <= min(2.0, 0.96 * fs / 2))
         if band.any():
             pk = np.argmax(np.where(band, p, 0))
-            out["peak"], out["ratio"] = float(f[pk]), float(p[pk] / np.median(p[band]))
-    w = slice(len(x) // 2, len(x) // 2 + int(30 * fs))
-    out["win"] = w
+            out["peak"], out["ratio"] = float(f[pk]), float(p[pk] / max(np.median(p[band]), 1e-9))
+    def offset(g):
+        # prefer a window where only the blades are in the way: footprint level closest to the reference level
+        a_, b_ = x[(t >= g["t0"]) & (t < g["t1"])], xr[(tr >= g["t0"]) & (tr < g["t1"])]
+        return abs(np.median(a_) - np.median(b_)) if len(a_) and len(b_) else 99.0
+    best = min(run, key=offset)
+    i0 = int(np.searchsorted(t, best["t0"]))
+    w = out["win"] = slice(i0, i0 + int(30 * fs))
     seg = x[w]
     if len(seg):
         out["dip_from"], out["dip_to"] = float(np.median(seg)), float(np.min(seg))

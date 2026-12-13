@@ -3,25 +3,28 @@
     "title": "Wind Turbine GNSS Field Test Report",
     "personnel": "Name (footprint site), Name (reference site)",
     "weather": "Overcast, 4 C, wind SSW 8 m/s",
-    "deviations": []
+    "deviations": [],
+    "turbine_state": "Turning for the whole session"
   },
   "turbine": {
     "model": "Manufacturer and model",
     "hub_height_m": 90,
     "rotor_diameter_m": 110,
     "tower_diameter_m": 4,
-    "tower_lat": 0.0,
-    "tower_lon": 0.0
+    "tower_lat": null,
+    "tower_lon": null
   },
   "footprint": {
     "distance_to_tower_m": 80,
     "bearing_to_tower_deg": 180,
     "antenna_height_m": 1.5,
-    "reference_llh": null
+    "reference_llh": null,
+    "position_note": "About 300 ft north of the tower"
   },
   "reference": {
     "distance_from_turbine_km": 2.4,
     "antenna_height_m": 1.5,
     "reference_llh": null
-  }
+  },
+  "_how_to_fill": "Everything about the turbine is optional. Best: tower_lat/tower_lon, hub_height_m and rotor_diameter_m from a public turbine database, with distance_to_tower_m and bearing_to_tower_deg left null (the tool computes them from the antenna position). If you measured distance and bearing yourself, enter them. If you know nothing, set all of these to null: the tool then finds the affected signals from the data."
 }

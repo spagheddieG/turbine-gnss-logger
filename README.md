@@ -14,6 +14,39 @@ pip install -r requirements.txt
 
 On Linux, tkinter may need a system package (`sudo apt install python3-tk`), and your user needs serial port access (`sudo usermod -aG dialout $USER`, then log out and in).
 
+## Quick start: record the data, then generate the report
+
+**Record (once per receiver, per session).** Run the logger on the machine attached to each F9P.
+
+```
+# with a screen: opens the window (Connect, Apply test configuration, Start logging)
+python f9p_logger.py
+
+# without a screen (Raspberry Pi, SSH)
+python f9p_logger.py --headless --role reference --session main --duration 120
+```
+
+A full test is four recordings:
+
+| Step | Where the receivers are | Session | Roles |
+| --- | --- | --- | --- |
+| 1. Baseline, 15 to 30+ minutes | Side by side at the reference site | `baseline` | one `footprint`, one `reference` |
+| 2. Main, 1 to 2 hours | One within about 300 ft of the turbine, one about 1 mile away | `main` | `footprint` near the turbine, `reference` far |
+
+Keep the same role on the same receiver for both steps, and start the two main recordings within a few minutes of each other. Files land in `~/turbine_test_data/<date>/<session>/`.
+
+**Combine.** Copy one machine's `~/turbine_test_data/<date>/` folder into the other's, so one dated folder holds all four `.ubx` files with their `.json` (and `_fieldlog.csv`) files.
+
+**Generate the report.** On a machine with the full install:
+
+```
+python make_report.py --folder ~/turbine_test_data/2026-12-10
+```
+
+This writes `report/turbine_gnss_report_<date>.docx`, `.pdf` and `.html` inside that dated folder. Run `python make_report.py` with no arguments for a file-picker window instead. To add personnel, weather or turbine details, copy `site_example.json` to `site.json` in the dated folder first; it is optional.
+
+The sections below give the details of each step. An example of the output is in `sample_report/`.
+
 ## 1. Logger
 
 ```
@@ -104,6 +137,16 @@ Copy the logger's `.json` and `_fieldlog.csv` files along with each `.ubx` file;
 
 **Site file.** Copy `site_example.json` to `site.json` in the data folder and fill it in. It holds what the receivers cannot know: personnel, weather, turbine model and geometry, deviations from the plan. `reference_llh` is `[latitude, longitude, ellipsoidal height]` for each antenna from PPP or a survey; leave it `null` to measure position error about each session's mean (scatter only, no bias).
 
+**If you cannot measure the turbine.** None of the turbine numbers are required. The tool works in three modes, chosen by what the site file contains:
+
+| What you provide | What the tool does |
+| --- | --- |
+| Distance and bearing to the tower, hub height, rotor diameter | Draws the rotor on the sky and splits results into "behind the rotor" and the rest |
+| Turbine coordinates, hub height and rotor diameter (for US turbines, look them up in the US Wind Turbine Database) | Computes distance and bearing from the antenna's own logged position, then works as above |
+| Nothing | Finds the affected signals from the data: two-minute windows whose signal strength is modulated at a blade-like rate (0.2 to 2 Hz) that the reference receiver does not see. Reports the modulation rate, the implied rpm, and the direction on the sky where it clusters |
+
+The data-driven search runs in every mode, and on the baseline pair as a control (it should flag nothing there). With no measurements, still note two things in the site file because they cost nothing: `turbine_state` (was it turning?) and `position_note` (roughly where you stood). The search needs the rotor to be turning and a 5 Hz or faster log; signals the turbine blocks without modulating are not caught by it.
+
 **Baseline.** Give both baseline files to get the "Baseline difference" column. A main-session difference is called attributable only when it is more than twice the baseline difference. Without a baseline the report says so and attributes nothing.
 
 **Output.** `turbine_gnss_report_<date>.docx`, `.pdf` and `.html`, a `figures` folder, and `metrics.json` with every number in the report. The text is generated from the data by fixed rules. Paragraphs marked `[Engineer]` need a person: interpretation, conclusions for the customer, and deviations.
@@ -134,8 +177,8 @@ These are the things the simulator cannot prove:
 | C/N0, signals tracked | RXM-RAWX, signals at or above 5 degrees elevation, split into the L1 band and the L2 band (L2C, L2OF, E5b, B2I) |
 | Cycle slips | A signal's lock time restarting between samples no more than 10 s apart |
 | Code multipath | MP1 and MP2 combinations, mean removed per continuous arc of at most 15 minutes, arcs under 30 s dropped |
-| Behind rotor / tower | Line of sight within the rotor disc's angular radius of the hub, or within the tower's width below the hub, from the entered geometry. Rotor yaw is not modelled: the disc is treated as face-on |
-| Blade modulation | Welch spectrum of L1 C/N0 for the satellite longest behind the rotor; "detected" when the strongest peak between 0.2 and 2 Hz is more than 8 times the median |
+| Behind rotor / tower | Line of sight within the rotor disc's angular radius of the hub, or within the tower's width below the hub, from the entered or computed geometry. Rotor yaw is not modelled: the disc is treated as face-on. With no geometry, the modulated windows below are used as the affected set instead |
+| Blade modulation | Each satellite's L1 C/N0 is cut into two-minute windows. A window is a hit when its spectrum peaks between 0.2 and 2 Hz at more than 10 times the median and the reference receiver shows no such peak. A detection needs at least three hits agreeing in frequency within 20% |
 | Position, velocity | NAV-PVT against the reference coordinate; a static antenna's true velocity is zero |
 | Data integrity | Gaps in RXM-RAWX epochs; MON-COMMS overrun counters |
 

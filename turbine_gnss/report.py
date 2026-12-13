@@ -6,8 +6,10 @@ import json
 import math
 import os
 
+import numpy as np
+
 from . import __version__, analysis, figures
-from .geom import Turbine
+from .geom import Turbine, llh_to_enu
 
 # (label, metric keys, decimals)
 ROWS = [
@@ -82,7 +84,17 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
     for k in ("hub_height_m", "rotor_diameter_m"):
         if st.get(k) in (None, "") and fp.meta.get(k) not in (None, ""):
             st[k] = float(fp.meta[k])
+    geom = "measured" if sf.get("distance_to_tower_m") not in (None, "") and sf.get("bearing_to_tower_deg") not in (None, "") else None
+    if geom is None and all(st.get(k) not in (None, "") for k in ("tower_lat", "tower_lon", "hub_height_m", "rotor_diameter_m")):
+        # distance and bearing from the turbine's published coordinates and the antenna's own position
+        good = fp.pvt["fix"] >= 2
+        ant = tuple(sf["reference_llh"]) if sf.get("reference_llh") else (float(fp.pvt["lat"][good].mean()), float(fp.pvt["lon"][good].mean()), float(fp.pvt["h"][good].mean()))
+        e, n, _ = llh_to_enu(float(st["tower_lat"]), float(st["tower_lon"]), ant[2], ant)
+        sf["distance_to_tower_m"], sf["bearing_to_tower_deg"] = round(float(np.hypot(e, n)), 1), round(float(np.degrees(np.arctan2(e, n)) % 360), 1)
+        geom = "coordinates"
     turbine = Turbine.from_site(dict(turbine=st, footprint=sf))
+    if turbine is None:
+        geom = None
     simulated = bool(fp.meta.get("simulated") or rf.meta.get("simulated"))
     stamp = "SIMULATED DATA" if simulated else ""
 
@@ -91,8 +103,11 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
     progress("Computing metrics")
     ref_f = tuple(sf["reference_llh"]) if sf.get("reference_llh") else None
     ref_r = tuple(sr["reference_llh"]) if sr.get("reference_llh") else None
-    mf, af = analysis.metrics(fpt, turbine, ref_f)
-    mr, ar = analysis.metrics(rft, turbine, ref_r)
+    progress("Searching for blade-rate modulation")
+    search = analysis.blade_search(fpt, rft)
+    aff = analysis.affected_fn(search) if turbine is None and search["detected"] else None
+    mf, af = analysis.metrics(fpt, turbine, ref_f, aff)
+    mr, ar = analysis.metrics(rft, turbine, ref_r, aff)
     d = _diff(mf, mr)
     integ_f, integ_r = analysis.integrity(fp, t0, t1), analysis.integrity(rf, t0, t1)
 
@@ -103,22 +118,25 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
         b0, b1 = analysis.common_window(ba, bb)
         ma, _ = analysis.metrics(ba.trim(b0, b1), None, None)
         mb, _ = analysis.metrics(bb.trim(b0, b1), None, None)
-        base = dict(a=ma, b=mb, diff={k: abs(v) for k, v in _diff(ma, mb).items()}, minutes=(b1 - b0) / 60000,
+        bsearch = analysis.blade_search(ba.trim(b0, b1), bb.trim(b0, b1))
+        base = dict(search=bsearch, a=ma, b=mb, diff={k: abs(v) for k, v in _diff(ma, mb).items()}, minutes=(b1 - b0) / 60000,
                     start=ba.utc(b0), stop=ba.utc(b1), names=(ba.meta.get("receiver_id") or ba.name, bb.meta.get("receiver_id") or bb.name))
     bd = base["diff"] if base else {}
 
     log = fp.fieldlog or site.get("field_log") or []
     fbp = analysis.fieldlog_blade_freq(log)
-    blade = analysis.blade_analysis(fpt, rft, af, fbp) if turbine else None
+    blade = analysis.blade_analysis(search, fbp)
+    # how the affected subset of observations is defined, and what to call it
+    zone = "behind the rotor" if turbine else "in blade-modulated windows"
 
     progress("Drawing figures")
     figdir = os.path.join(out_dir, "figures")
     os.makedirs(figdir, exist_ok=True)
     figs = dict(
-        sky=figures.fig_sky_cn0(fpt, rft, af, ar, turbine, figdir, stamp),
+        sky=figures.fig_sky_cn0(fpt, rft, af, ar, turbine, figdir, stamp, search["segments"]),
         elev=figures.fig_cn0_elevation(fpt, rft, af, ar, turbine, figdir, stamp),
         blade=figures.fig_blade(blade, figdir, stamp),
-        slips=figures.fig_slips(fpt, rft, af, ar, turbine, figdir, stamp),
+        slips=figures.fig_slips(fpt, rft, af, ar, turbine, figdir, stamp, search["segments"]),
         pos=figures.fig_position(fpt, rft, af, ar, mf, mr, figdir, stamp),
         sats=figures.fig_sats_pdop(fpt, rft, figdir, stamp),
         rf=figures.fig_spectrum(fpt, rft, figdir, stamp),
@@ -139,9 +157,9 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
     jh = _judge(d.get("h_rms"), bd.get("h_rms"))
     jv = _judge(d.get("v_rms"), bd.get("v_rms"))
     js = _judge(d.get("slips_L1"), bd.get("slips_L1"))
-    has_rotor = turbine is not None and mf["rotor_fraction"] > 0
+    has_rotor = mf["rotor_fraction"] > 0
     rot_drop = (mr["cno_rotor_L1"] - mf["cno_rotor_L1"]) if has_rotor else float("nan")
-    modulated = bool(blade and blade.get("ratio") and blade["ratio"] > 8)
+    modulated = search["detected"]
     slip_total_f = mf["slipcount_L1"] + mf["slipcount_L2"]
     slip_total_r = mr["slipcount_L1"] + mr["slipcount_L2"]
     slip_rotor = mf["slipcount_rotor_L1"] + mf["slipcount_rotor_L2"]
@@ -149,16 +167,21 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
     B.append(("h2", "R1. Summary"))
     B.append(("p", f"Two receivers logged {hours * 60:.0f} minutes of concurrent data from {_hm(start)} to {_hm(stop)} UTC at {fp.rate_hz:g} Hz, "
                    f"one in the turbine footprint and one at the reference site. "
-                   + (f"The footprint antenna was {sf['distance_to_tower_m']:g} m from the tower on a bearing of {sf['bearing_to_tower_deg']:g} degrees to it." if turbine else "No turbine geometry was supplied, so results are not split by position relative to the rotor.")))
+                   + (f"The footprint antenna was {sf['distance_to_tower_m']:g} m from the tower on a bearing of {sf['bearing_to_tower_deg']:g} degrees to it"
+                      + (", computed from the turbine coordinates in the site file." if geom == "coordinates" else ".") if turbine else
+                      "No turbine measurements were taken. The affected signals are identified from the data: two-minute windows whose signal strength is modulated at a blade-like rate that the reference receiver does not see." if modulated else
+                      "No turbine measurements were taken and no blade-rate modulation was found, so results are not split into affected and unaffected signals.")))
     s1 = (f"Mean L1 C/N0 was {mf['cno_L1']:.1f} dB-Hz in the footprint against {mr['cno_L1']:.1f} at the reference ({d['cno_L1']:+.1f} dB)."
-          + (f" For observations behind the rotor it was {mf['cno_rotor_L1']:.1f} against {mr['cno_rotor_L1']:.1f} ({-rot_drop:+.1f} dB)." if has_rotor else ""))
-    if blade is None:
-        s2 = "Not assessed: no satellite spent long enough behind the rotor, or no turbine geometry was supplied."
-    elif modulated:
-        s2 = (f"Yes. {blade['sat']} C/N0 behind the rotor shows a spectral peak at {blade['peak']:.2f} Hz, {blade['ratio']:.0f} times the median level"
-              + (f"; the blade-passing frequency from the field log is {fbp[0]:.2f} Hz." if fbp else "; no blade-pass timing was logged to compare it with."))
+          + (f" For observations {zone} it was {mf['cno_rotor_L1']:.1f} against {mr['cno_rotor_L1']:.1f} ({-rot_drop:+.1f} dB)." if has_rotor else ""))
+    if modulated:
+        s2 = (f"Yes. {search['n_hit']} of {search['n_windows']} two-minute signal windows, on {len(search['sats'])} satellites, show a spectral peak near "
+              f"{search['f_med']:.2f} Hz (range {search['f_lo']:.2f} to {search['f_hi']:.2f} Hz) that the reference receiver does not show for the same satellites at the same time. "
+              f"For a three-blade rotor that rate is about {search['rpm3']:.0f} rpm."
+              + (f" The blade-passing frequency timed in the field log is {fbp[0]:.2f} Hz." if fbp else " No blade-pass timing was recorded to compare it with."))
+    elif search["n_windows"]:
+        s2 = f"No. None of the {search['n_windows']} two-minute signal windows showed a consistent periodic peak between 0.2 and 2 Hz that was absent at the reference."
     else:
-        s2 = f"No clear periodic modulation was found in {blade['sat']} C/N0 behind the rotor (strongest peak {blade.get('ratio') or 0:.1f} times the median level)."
+        s2 = "Not assessed: the data rate or session length was too low for the search."
     s3 = (f"L1 cycle slips were {mf['slips_L1']:.1f} per hour in the footprint against {mr['slips_L1']:.1f} at the reference; this difference is {_judge_text(js)}. "
           f"Code multipath RMS (MP1) was {mf['mp_L1']:.2f} m against {mr['mp_L1']:.2f} m.")
     s4 = (f"Horizontal RMS error was {mf['h_rms']:.2f} m against {mr['h_rms']:.2f} m ({d['h_rms']:+.2f} m); this is {_judge_text(jh)}. "
@@ -174,7 +197,10 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
         ("Turbine manufacturer and model", tw(st, "model")),
         ("Hub height and rotor diameter (m)", f"{tw(st, 'hub_height_m')} and {tw(st, 'rotor_diameter_m')}"),
         ("Tower base coordinates", f"{tw(st, 'tower_lat')}, {tw(st, 'tower_lon')}"),
-        ("Footprint antenna: distance (m) and bearing (deg) to tower", f"{tw(sf, 'distance_to_tower_m')} m, {tw(sf, 'bearing_to_tower_deg')} deg"),
+        ("Footprint antenna: distance (m) and bearing (deg) to tower", f"{tw(sf, 'distance_to_tower_m', 'not measured')} m, {tw(sf, 'bearing_to_tower_deg', 'not measured')} deg"),
+        ("Footprint antenna position note", tw(sf, "position_note")),
+        ("Turbine geometry source", {"measured": "measured on site", "coordinates": "computed from turbine coordinates and published dimensions"}.get(geom, "none: affected signals identified from the data")),
+        ("Turbine state (observed)", tw(test, "turbine_state")),
         ("Footprint antenna height (m)", tw(sf, "antenna_height_m", tw(fp.meta, "antenna_height_m"))),
         ("Reference antenna distance from turbine", f"{tw(sr, 'distance_from_turbine_km')} km"),
         ("Reference antenna height (m)", tw(sr, "antenna_height_m", tw(rf.meta, "antenna_height_m"))),
@@ -205,7 +231,10 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
             rows.append((r.get("time_utc", "")[11:19] or r.get("time_utc", ""), r.get("seconds_for_10_blade_passes", ""), f, r.get("nacelle_heading_deg", ""), r.get("wind", ""), r.get("note", "")))
         B.append(("table", ["Time (UTC)", "Seconds for 10 blade passes", "Blade-pass frequency (Hz)", "Nacelle heading (deg)", "Wind", "Notes"], rows))
     else:
-        B.append(("p", "[Engineer] No field log file was found beside the footprint data file. Paste the field log sheet here."))
+        B.append(("p", "No field log was kept." + (f" From the data, the blade-passing frequency was about {search['f_med']:.2f} Hz ({search['f_lo']:.2f} to {search['f_hi']:.2f} Hz), "
+                       f"or roughly {search['rpm3']:.0f} rpm for a three-blade rotor, so the turbine was turning during at least {search['minutes']:.0f} minutes of signal windows." if modulated else
+                       " The data shows no blade-rate modulation, so it cannot confirm that the turbine was turning.")
+                       + f" Observed state from the site file: {tw(test, 'turbine_state')}."))
 
     B.append(("h2", "R5. Data integrity"))
     gaps = lambda g: "0" if not g["gaps"] else "; ".join(f"{n} epoch(s) at {_hm(t)}" for t, n in g["gaps"][:5]) + (f"; and {len(g['gaps']) - 5} more" if len(g["gaps"]) > 5 else "")
@@ -221,6 +250,8 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
 
     B.append(("h2", "R6. Co-located baseline"))
     if base:
+        B.append(("p", f"Blade-rate search on the baseline pair, as a control: {base['search']['n_hit']} of {base['search']['n_windows']} windows flagged"
+                       + (" (none expected, since both receivers sat together away from the turbine)." if not base["search"]["detected"] else ". A detection here means the search is not specific to the turbine; treat the main-session detection with caution.")))
         B.append(("p", f"Both receivers ran side by side for {base['minutes']:.0f} minutes. The differences below are the noise floor: a main-session difference is attributed to the site only when it is more than twice the baseline difference. Position error here is measured about each receiver's own mean."))
         B.append(("table", ["Metric", f"Receiver {base['names'][0]}", f"Receiver {base['names'][1]}", "Difference"],
                   [(lab, _cells(base["a"], keys, dec + 1 if dec < 3 else dec), _cells(base["b"], keys, dec + 1 if dec < 3 else dec), _cells(base["diff"], keys, dec + 1 if dec < 3 else dec)) for lab, keys, dec in BASELINE_ROWS]))
@@ -230,24 +261,31 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
     B.append(("h2", "R7. Results"))
     if turbine:
         B.append(("p", f"{mf['sats_rotor']} satellites passed behind the rotor disc and {mf['sats_tower']} behind the tower; {100 * mf['rotor_fraction']:.0f}% of footprint observations were behind the rotor."))
+    elif modulated:
+        B.append(("p", f"{mf['sats_rotor']} satellites showed blade-rate modulation; {100 * mf['rotor_fraction']:.0f}% of footprint observations fall in modulated windows. "
+                       f"Those windows centre on azimuth {search['az']:.0f} degrees and span {search['el_lo']:.0f} to {search['el_hi']:.0f} degrees elevation, which is where the turbine should stand as seen from the antenna."))
     B.append(("table", ["Metric", "Footprint", "Reference", "Difference", "Baseline difference"],
               [(lab, _cells(mf, keys, dec), _cells(mr, keys, dec), _cells(d, keys, dec, True), _cells(bd, keys, dec) if base else "not run") for lab, keys, dec in ROWS]))
     if mf["ref_is_mean"] or mr["ref_is_mean"]:
         B.append(("note", "Position error is measured about each session's own mean position because no reference coordinates were supplied. It shows scatter only: a constant position bias would not appear."))
     if has_rotor:
-        B.append(("p", f"For observations behind the rotor only, footprint against reference: mean L1 C/N0 {mf['cno_rotor_L1']:.1f} against {mr['cno_rotor_L1']:.1f} dB-Hz, "
+        if not turbine:
+            B.append(("note", "The modulated windows were selected because their signal strength dips, so lower C/N0 inside them is expected by construction. Cycle slips and multipath in those windows are independent of the selection."))
+        B.append(("p", f"For observations {zone} only, footprint against reference: mean L1 C/N0 {mf['cno_rotor_L1']:.1f} against {mr['cno_rotor_L1']:.1f} dB-Hz, "
                        f"L2 {mf['cno_rotor_L2']:.1f} against {mr['cno_rotor_L2']:.1f} dB-Hz; MP1 RMS {_num(mf['mp_rotor_L1'], 2)} against {_num(mr['mp_rotor_L1'], 2)} m, "
                        f"MP2 RMS {_num(mf['mp_rotor_L2'], 2)} against {_num(mr['mp_rotor_L2'], 2)} m."))
-    B.append(("img", figs["sky"], "Figure 1. L1 C/N0 on the sky at both sites, and footprint minus reference for matching 30 second bins. The black outline is the rotor disc and tower as seen from the footprint antenna."))
+    B.append(("img", figs["sky"], "Figure 1. L1 C/N0 on the sky at both sites, and footprint minus reference for matching 30 second bins."
+              + (" The black outline is the rotor disc and tower as seen from the footprint antenna." if turbine else "")
+              + (" Black rings mark two-minute windows with blade-rate modulation." if modulated else "")))
     B.append(("img", figs["elev"], "Figure 2. Mean C/N0 against elevation, per band. The shaded span is the range of elevations the rotor covers."))
     if figs["blade"]:
-        cap = f"Figure 3. {blade['sat']} L1 C/N0 while behind the rotor ({blade['minutes']:.0f} minutes in total), and its spectrum at both sites."
-        if modulated:
+        cap = f"Figure 3. {blade['sat']} L1 C/N0 during detected modulation ({blade['minutes']:.0f} minutes of modulated windows in total), and its spectrum at both sites."
+        if modulated and blade.get("peak"):
             cap += f" Footprint C/N0 dips from about {blade['dip_from']:.0f} to {blade['dip_to']:.0f} dB-Hz; the spectrum peaks at {blade['peak']:.2f} Hz."
         B.append(("img", figs["blade"], cap))
     else:
-        B.append(("p", "Figure 3 (blade modulation) was not produced: no satellite spent long enough behind the rotor, or no turbine geometry was supplied."))
-    B.append(("img", figs["slips"], f"Figure 4. Cycle slip locations. Footprint: {slip_total_f} slips" + (f", {slip_rotor} of them behind the rotor" if has_rotor else "") + f". Reference: {slip_total_r} slips."))
+        B.append(("p", "Figure 3 (blade modulation) was not produced: no blade-rate modulation was detected."))
+    B.append(("img", figs["slips"], f"Figure 4. Cycle slip locations. Footprint: {slip_total_f} slips" + (f", {slip_rotor} of them {zone}" if has_rotor else "") + f". Reference: {slip_total_r} slips."))
     B.append(("img", figs["pos"], "Figure 5. Horizontal position error scatter at each site, and horizontal error against time."))
     B.append(("img", figs["sats"], "Figure 6. Satellites used and PDOP against time."))
     if figs["rf"]:
@@ -261,7 +299,7 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
     B.append(("h2", "R9. Discussion"))
     B.append(("pb", "1. Does the turbine block or weaken signals? ", s1 + f" The whole-sky difference of {d['cno_L1']:+.1f} dB is {_judge_text(_judge(d.get('cno_L1'), bd.get('cno_L1')))} (Figures 1 and 2)."))
     B.append(("pb", "2. Does the rotor modulate the signals? ", s2 + " (Figure 3)"))
-    extra = f" {slip_rotor} of the {slip_total_f} footprint slips ({100 * slip_rotor / slip_total_f:.0f}%) fell in the {100 * mf['rotor_fraction']:.0f}% of observations behind the rotor." if has_rotor and slip_total_f else ""
+    extra = f" {slip_rotor} of the {slip_total_f} footprint slips ({100 * slip_rotor / slip_total_f:.0f}%) fell in the {100 * mf['rotor_fraction']:.0f}% of observations {zone}." if has_rotor and slip_total_f else ""
     B.append(("pb", "3. Does the turbine increase cycle slips and multipath? ", s3 + extra + f" The MP1 difference of {d['mp_L1']:+.2f} m is {_judge_text(_judge(d.get('mp_L1'), bd.get('mp_L1')))} (Figure 4)."))
     B.append(("pb", "4. Does this change the navigation solution? ", s4 + f" Reported hAcc differed by {d['hacc']:+.2f} m (Figures 5 and 6)."))
     B.append(("p", "[Engineer] Add interpretation: which effects matter for the customer's use, and anything in the field log (vehicles, weather, turbine behaviour) that could explain a result."))
@@ -269,9 +307,9 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
     B.append(("h2", "R10. Conclusions and recommendations"))
     facts = []
     if has_rotor and not math.isnan(rot_drop):
-        facts.append(("", f"Signals behind the rotor were {rot_drop:.1f} dB weaker on L1 than the same signals at the reference site."))
-    if blade is not None:
-        facts.append(("", f"Blade-rate modulation of C/N0 was {'detected at %.2f Hz' % blade['peak'] if modulated else 'not detected'}."))
+        facts.append(("", f"Signals {zone} were {rot_drop:.1f} dB weaker on L1 than the same signals at the reference site."))
+    if search["n_windows"]:
+        facts.append(("", f"Blade-rate modulation of C/N0 was {'detected near %.2f Hz on %d satellites' % (search['f_med'], len(search['sats'])) if modulated else 'not detected'}."))
     facts.append(("", f"Cycle-slip rate in the footprint was {mf['slips_L1'] / mr['slips_L1']:.1f} times the reference rate on L1 ({_judge_text(js)})." if mr["slips_L1"] > 0 else f"L1 cycle slips: {mf['slips_L1']:.1f} per hour in the footprint, none at the reference."))
     facts.append(("", f"Horizontal RMS error differed by {d['h_rms']:+.2f} m ({_judge_text(jh)})."))
     facts.append(("", f"Vertical RMS error differed by {d['v_rms']:+.2f} m ({_judge_text(jv)})."))
@@ -279,19 +317,24 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
     facts.append(("", f"Jamming indicator: mean {mf['jam_mean']:.1f} in the footprint against {mr['jam_mean']:.1f} at the reference."))
     B.append(("ul", facts))
     B.append(("p", "These results describe one turbine, one antenna position, one receiver type and one session. They do not show how the effect changes with distance, bearing, turbine state or positioning mode."))
+    if not turbine:
+        B.append(("p", "Turbine dimensions, rotor speed and rotor direction were not measured. The effect is attributed to the turbine on three grounds: the footprint receiver was near it, the reference receiver saw the same satellites without the effect, and the modulation rate fits a turning rotor. "
+                       "Signals the turbine blocked or reflected without modulating them are not in the affected set, so the figures for that set understate the turbine's total reach."))
     B.append(("p", "[Engineer] State the conclusions for the customer and the recommended follow-up testing."))
 
     B.append(("h2", "R11. Appendices"))
     files = [("", f"Footprint file: {fp.name}"), ("", f"Reference file: {rf.name}")]
     if base:
         files += [("", f"Baseline files: {os.path.basename(base_fp)}; {os.path.basename(base_rf)}")]
-    files += [("", f"Analysis: turbine_gnss {__version__}; cycle slips counted as carrier lock-time resets; multipath from dual-frequency code-minus-carrier combinations with the mean removed per arc (arcs under 30 s dropped); observations below {analysis.MIN_EL:g} degrees elevation excluded."),
+    files += [("", f"Analysis: turbine_gnss {__version__}; cycle slips counted as carrier lock-time resets; multipath from dual-frequency code-minus-carrier combinations with the mean removed per arc (arcs under 30 s dropped); observations below {analysis.MIN_EL:g} degrees elevation excluded; blade-rate search over two-minute windows of each satellite's L1 C/N0 (peak between 0.2 and 2 Hz more than 10 times the median, absent at the reference, at least three windows agreeing within 20%)."),
               ("", "Reference coordinates: " + ("supplied in the site file" if not (mf["ref_is_mean"] or mr["ref_is_mean"]) else "session mean position (scatter only)") + "."),
               ("", "[Engineer] Attach site photos, sky-view photos and the scanned field log sheets.")]
     B.append(("ul", files))
 
     with open(os.path.join(out_dir, "metrics.json"), "w") as f:
         json.dump(dict(footprint=mf, reference=mr, difference=d, baseline_difference=bd, blade=dict(sat=blade["sat"], peak_hz=blade["peak"], ratio=blade["ratio"]) if blade else None,
+                       search={k: v for k, v in search.items() if k not in ("segments", "A", "B")}, baseline_search_hits=base["search"]["n_hit"] if base else None,
+                       geometry=dict(source=geom, distance_m=sf.get("distance_to_tower_m"), bearing_deg=sf.get("bearing_to_tower_deg")),
                        window_utc=[start.isoformat(), stop.isoformat()]), f, indent=1, default=str)
     out = {}
     stem = os.path.join(out_dir, f"turbine_gnss_report_{start:%Y%m%d}")

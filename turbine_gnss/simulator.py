@@ -292,7 +292,9 @@ def write_session(path, sky, start_utc, minutes, in_footprint, seed, role, sessi
     return meta
 
 
-def write_demo(out, minutes=30.0, baseline_minutes=10.0, seed=7):
+def write_demo(out, minutes=30.0, baseline_minutes=10.0, seed=7, geometry="measured"):
+    """geometry: "measured" (tape-measure numbers and a field log), "coordinates" (turbine position and
+    published dimensions only) or "none" (nothing about the turbine)."""
     os.makedirs(out, exist_ok=True)
     start = dt.datetime(2026, 12, 10, 15, 0, 0, tzinfo=dt.timezone.utc)
     sky = Sky(seed, gps_seconds(start))
@@ -306,22 +308,33 @@ def write_demo(out, minutes=30.0, baseline_minutes=10.0, seed=7):
             pb = os.path.join(out, f"20261210_141000_baseline_{role}_{uid}.ubx")
             write_session(pb, sky, base, baseline_minutes, False, sd + 1000, role, "baseline", uid=uid)
             paths["baseline_" + role] = pb
-    rows = []
-    for m in np.arange(0, minutes + 0.1, 15 if minutes >= 30 else 5):
-        f = float(blade_freq(m * 60))
-        rows.append([(start + dt.timedelta(minutes=float(m))).strftime("%Y-%m-%dT%H:%M:%SZ"), f"{10 / f:.1f}", "200", "SSW 8 m/s", ""])
-    with open(os.path.splitext(paths["footprint"])[0] + "_fieldlog.csv", "w", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(["time_utc", "seconds_for_10_blade_passes", "nacelle_heading_deg", "wind", "note"])
-        w.writerows(rows)
+    if geometry == "measured":
+        rows = []
+        for m in np.arange(0, minutes + 0.1, 15 if minutes >= 30 else 5):
+            f = float(blade_freq(m * 60))
+            rows.append([(start + dt.timedelta(minutes=float(m))).strftime("%Y-%m-%dT%H:%M:%SZ"), f"{10 / f:.1f}", "200", "SSW 8 m/s", ""])
+        with open(os.path.splitext(paths["footprint"])[0] + "_fieldlog.csv", "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["time_utc", "seconds_for_10_blade_passes", "nacelle_heading_deg", "wind", "note"])
+            w.writerows(rows)
     site = dict(
         test=dict(title="Wind Turbine GNSS Field Test (SIMULATED DATA)", personnel="Engineer A (footprint), Engineer B (reference)",
-                  weather="Overcast, 4 C, wind SSW 8 m/s", deviations=["Simulated data: every number in this report is fictitious."]),
+                  weather="Overcast, 4 C, wind SSW 8 m/s", turbine_state="Turning for the whole session",
+                  deviations=["Simulated data: every number in this report is fictitious."]),
         turbine=dict(model="Example Wind EW-2.5 (fictitious)", hub_height_m=90, rotor_diameter_m=110, tower_diameter_m=4,
                      tower_lat=41.89928, tower_lon=-93.5),
-        footprint=dict(distance_to_tower_m=80, bearing_to_tower_deg=180, antenna_height_m=1.5, reference_llh=list(ORIGIN)),
+        footprint=dict(distance_to_tower_m=80, bearing_to_tower_deg=180, antenna_height_m=1.5, reference_llh=list(ORIGIN),
+                       position_note="About 260 ft north of the tower"),
         reference=dict(distance_from_turbine_km=2.4, antenna_height_m=1.5, reference_llh=list(ORIGIN)),
     )
+    if geometry != "measured":
+        del site["footprint"]["distance_to_tower_m"], site["footprint"]["bearing_to_tower_deg"]
+        site["test"]["deviations"].append("No tape-measure or stopwatch measurements of the turbine were taken.")
+    if geometry == "none":
+        site["turbine"] = dict(model="not identified")
+        site["footprint"]["reference_llh"] = site["reference"]["reference_llh"] = None
+        site["footprint"]["position_note"] = "Within about 300 ft of the tower, north side"
+        site["reference"]["distance_from_turbine_km"] = 1.6
     with open(os.path.join(out, "site.json"), "w") as f:
         json.dump(site, f, indent=1)
     paths["site"] = os.path.join(out, "site.json")
@@ -333,6 +346,8 @@ if __name__ == "__main__":
     ap.add_argument("--out", default="demo_data")
     ap.add_argument("--minutes", type=float, default=30.0)
     ap.add_argument("--baseline-minutes", type=float, default=10.0)
+    ap.add_argument("--geometry", choices=["measured", "coordinates", "none"], default="measured",
+                    help="how much is known about the turbine in the demo site file")
     a = ap.parse_args()
-    for k, v in write_demo(a.out, a.minutes, a.baseline_minutes).items():
+    for k, v in write_demo(a.out, a.minutes, a.baseline_minutes, geometry=a.geometry).items():
         print(f"{k}: {v}")

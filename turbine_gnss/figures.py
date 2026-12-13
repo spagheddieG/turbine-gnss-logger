@@ -51,6 +51,15 @@ def _turbine(ax, turbine, label=True):
                     arrowprops=dict(arrowstyle="-", color=INK, lw=0.6))
 
 
+def _mark_hits(ax, segs):
+    """Ring each two-minute window where blade-rate modulation was detected."""
+    hits = [g for g in (segs or []) if g["hit"]]
+    if hits:
+        ax.scatter(np.radians([g["az"] for g in hits]), [90 - g["el"] for g in hits], s=26, facecolors="none", edgecolors=INK,
+                   linewidths=0.6, alpha=0.75, zorder=5, label="blade-rate modulation")
+        ax.legend(loc="lower center", bbox_to_anchor=(0.5, -0.2), fontsize=8, handletextpad=0.2)
+
+
 def _bins30(ds, sky):
     """30 s mean L1 C/N0 per satellite: {(sat key, bin): (cno, az, el)} as aligned arrays."""
     raw = ds.raw
@@ -63,7 +72,7 @@ def _bins30(ds, sky):
     return uk, mean(raw["cno"][sel]), az, mean(raw["el"][sel])
 
 
-def fig_sky_cn0(fp, rf, afp, arf, turbine, out, stamp=""):
+def fig_sky_cn0(fp, rf, afp, arf, turbine, out, stamp="", segs=None):
     with matplotlib.rc_context(RC):
         fig = Figure(figsize=(13, 4.9))
         axs = fig.subplots(1, 3, subplot_kw=dict(projection="polar"), gridspec_kw=dict(wspace=0.35))
@@ -78,7 +87,8 @@ def fig_sky_cn0(fp, rf, afp, arf, turbine, out, stamp=""):
         _polar(axs[2], "Footprint minus reference")
         sd = axs[2].scatter(np.radians(azf[a]), 90 - elf[a], c=cf[a] - cr[b], cmap=DIV, vmin=-4, vmax=4, s=5, linewidths=0)
         _turbine(axs[2], turbine, False)
-        fig.colorbar(sd, ax=axs[2], orientation="horizontal", fraction=0.045, pad=0.1, label="C/N0 difference (dB)")
+        _mark_hits(axs[2], segs)
+        fig.colorbar(sd, ax=axs[2], orientation="horizontal", fraction=0.045, pad=0.16 if segs and any(g["hit"] for g in segs) else 0.1, label="C/N0 difference (dB)")
         return _save(fig, out, "fig1_skyplot_cn0.png", stamp)
 
 
@@ -120,7 +130,7 @@ def fig_blade(blade, out, stamp=""):
             r = (blade["rt"] >= t[0]) & (blade["rt"] <= t[-1])
             axs[0].plot((blade["rt"][r] - t[0]) / 1000, blade["rf"][r], color=GREY, lw=1.5, label="Reference")
             axs[0].plot((t - t[0]) / 1000, blade["fp"][w], color=BLUE, lw=1.8, label="Footprint")
-        axs[0].set_title(f"{blade['sat']} L1 C/N0 while behind the rotor (30 s)")
+        axs[0].set_title(f"{blade['sat']} L1 C/N0 during detected modulation (30 s)")
         axs[0].set_xlabel("Time (s)")
         axs[0].set_ylabel("C/N0 (dB-Hz)")
         axs[0].legend(loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=2)
@@ -128,12 +138,12 @@ def fig_blade(blade, out, stamp=""):
             axs[1].semilogy(blade["f_rf"][1:], blade["p_rf"][1:], color=GREY, lw=1.5)
         if "p_fp" in blade:
             axs[1].semilogy(blade["f"][1:], blade["p_fp"][1:], color=BLUE, lw=1.5)
-        fb = blade["fbp_log"][0] if blade.get("fbp_log") else None
+        fb, src = (blade["fbp_log"][0], "field log") if blade.get("fbp_log") else (blade.get("fbp_data"), "from data")
         if fb:
             for h in (1, 2, 3):
                 if h * fb < blade["fs"] / 2:
                     axs[1].axvline(h * fb, color=INK, lw=0.8, ls=(0, (3, 3)))
-                    axs[1].text(h * fb + 0.02, 0.92, f"blade-pass\n{fb:.2f} Hz (field log)" if h == 1 else f"{h}x",
+                    axs[1].text(h * fb + 0.02, 0.92, f"blade-pass\n{fb:.2f} Hz ({src})" if h == 1 else f"{h}x",
                                 transform=axs[1].get_xaxis_transform(), fontsize=8, va="top", color=INK)
         axs[1].set_title(f"{blade['sat']} L1 C/N0 spectrum")
         axs[1].set_xlabel("Frequency (Hz)")
@@ -142,7 +152,7 @@ def fig_blade(blade, out, stamp=""):
         return _save(fig, out, "fig3_blade_modulation.png", stamp)
 
 
-def fig_slips(fp, rf, afp, arf, turbine, out, stamp=""):
+def fig_slips(fp, rf, afp, arf, turbine, out, stamp="", segs=None):
     with matplotlib.rc_context(RC):
         fig = Figure(figsize=(9, 4.6))
         axs = fig.subplots(1, 2, subplot_kw=dict(projection="polar"))
@@ -155,6 +165,7 @@ def fig_slips(fp, rf, afp, arf, turbine, out, stamp=""):
             ax.scatter(np.radians(raw["az"][bg][::step]), 90 - raw["el"][bg][::step], s=1.5, color=GRID, linewidths=0)
             ax.scatter(np.radians(raw["az"][s]), 90 - raw["el"][s], s=22, facecolors=col, edgecolors=SURF, linewidths=0.8, zorder=3)
         _turbine(axs[0], turbine)
+        _mark_hits(axs[0], segs)
         return _save(fig, out, "fig4_cycle_slips.png", stamp)
 
 
