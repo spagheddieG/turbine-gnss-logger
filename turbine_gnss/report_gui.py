@@ -1,0 +1,195 @@
+"""Report generator front end: a file-picker window, or a command line when arguments are given."""
+import argparse
+import glob
+import json
+import os
+import queue
+import subprocess
+import sys
+import threading
+
+FIELDS = [
+    ("footprint", "Footprint receiver, main session (.ubx)", True),
+    ("reference", "Reference receiver, main session (.ubx)", True),
+    ("base_fp", "Footprint receiver, baseline session (.ubx, optional)", False),
+    ("base_rf", "Reference receiver, baseline session (.ubx, optional)", False),
+    ("site", "Site file (.json, optional)", False),
+]
+PATTERNS = {"footprint": "*_main_footprint_*.ubx", "reference": "*_main_reference_*.ubx", "base_fp": "*_baseline_footprint_*.ubx",
+            "base_rf": "*_baseline_reference_*.ubx", "site": "site*.json"}
+
+
+def find_in_folder(folder):
+    """Newest file matching each logger naming pattern, in the folder or any subfolder (date/session layout)."""
+    out = {}
+    for key, pat in PATTERNS.items():
+        hits = glob.glob(os.path.join(folder, pat)) + glob.glob(os.path.join(folder, "**", pat), recursive=True)
+        hits = [h for h in hits if os.sep + "report" + os.sep not in h]
+        if hits:
+            out[key] = max(set(hits), key=os.path.basename)   # names start with the UTC time stamp
+    return out
+
+
+def default_out(footprint_path):
+    """<test folder>/report: beside the main/ and baseline/ session folders when that layout is in use."""
+    d = os.path.dirname(os.path.abspath(footprint_path))
+    if os.path.basename(d) in ("main", "baseline"):
+        d = os.path.dirname(d)
+    return os.path.join(d, "report")
+
+
+def generate(paths, out_dir, formats, progress=print):
+    from . import report
+    site = {}
+    if paths.get("site"):
+        with open(paths["site"]) as f:
+            site = json.load(f)
+    return report.run(paths["footprint"], paths["reference"], site, out_dir, paths.get("base_fp") or None, paths.get("base_rf") or None, formats, progress)
+
+
+def open_folder(path):
+    try:
+        if sys.platform.startswith("win"):
+            os.startfile(path)
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        else:
+            subprocess.Popen(["xdg-open", path])
+    except Exception:
+        pass
+
+
+def gui():
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+
+    root = tk.Tk()
+    root.title("Turbine GNSS Report Generator")
+    root.geometry("860x560")
+    frm = ttk.Frame(root, padding=10)
+    frm.pack(fill="both", expand=True)
+    frm.columnconfigure(1, weight=1)
+    var = {k: tk.StringVar() for k, _, _ in FIELDS}
+    out_var = tk.StringVar()
+    fmt = {f: tk.BooleanVar(value=True) for f in ("docx", "pdf", "html")}
+    results = queue.Queue()
+
+    def pick(key):
+        types = [("Site file", "*.json")] if key == "site" else [("UBX log", "*.ubx"), ("All files", "*.*")]
+        p = filedialog.askopenfilename(filetypes=types)
+        if p:
+            var[key].set(p)
+            if not out_var.get() and key == "footprint":
+                out_var.set(default_out(p))
+
+    def pick_folder():
+        d = filedialog.askdirectory()
+        if not d:
+            return
+        found = find_in_folder(d)
+        for k, p in found.items():
+            var[k].set(p)
+        out_var.set(default_out(found["footprint"]) if found.get("footprint") else os.path.join(d, "report"))
+        say(f"Found {len(found)} of {len(FIELDS)} inputs in {d}" + ("" if found else ". Files must use the logger's names, e.g. 20261210_150000_main_footprint_ID.ubx"))
+
+    def say(text):
+        log.configure(state="normal")
+        log.insert("end", text + "\n")
+        log.see("end")
+        log.configure(state="disabled")
+
+    ttk.Button(frm, text="Fill from a data folder...", command=pick_folder).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+    for i, (key, label, _) in enumerate(FIELDS, start=1):
+        ttk.Label(frm, text=label).grid(row=i, column=0, sticky="w", pady=2)
+        ttk.Entry(frm, textvariable=var[key]).grid(row=i, column=1, sticky="ew", padx=6)
+        ttk.Button(frm, text="Browse", command=lambda k=key: pick(k)).grid(row=i, column=2)
+    r = len(FIELDS) + 1
+    ttk.Label(frm, text="Output folder").grid(row=r, column=0, sticky="w", pady=2)
+    ttk.Entry(frm, textvariable=out_var).grid(row=r, column=1, sticky="ew", padx=6)
+    ttk.Button(frm, text="Browse", command=lambda: out_var.set(filedialog.askdirectory() or out_var.get())).grid(row=r, column=2)
+    box = ttk.Frame(frm)
+    box.grid(row=r + 1, column=0, columnspan=3, sticky="w", pady=8)
+    ttk.Label(box, text="Formats:").pack(side="left")
+    for f, label in (("docx", "Word (.docx)"), ("pdf", "PDF"), ("html", "HTML")):
+        ttk.Checkbutton(box, text=label, variable=fmt[f]).pack(side="left", padx=8)
+    run_btn = ttk.Button(frm, text="Generate report")
+    run_btn.grid(row=r + 2, column=0, sticky="w")
+    open_btn = ttk.Button(frm, text="Open output folder", state="disabled", command=lambda: open_folder(out_var.get()))
+    open_btn.grid(row=r + 2, column=1, sticky="w", padx=6)
+    log = tk.Text(frm, height=14, wrap="word", state="disabled")
+    log.grid(row=r + 3, column=0, columnspan=3, sticky="nsew", pady=(8, 0))
+    frm.rowconfigure(r + 3, weight=1)
+
+    def start():
+        paths = {k: v.get().strip() for k, v in var.items()}
+        missing = [label for k, label, req in FIELDS if req and not os.path.isfile(paths[k])]
+        if missing:
+            messagebox.showwarning("Generate report", "Choose these files first:\n\n" + "\n".join(missing))
+            return
+        if bool(paths["base_fp"]) != bool(paths["base_rf"]):
+            messagebox.showwarning("Generate report", "The baseline needs both files, or neither.")
+            return
+        formats = [f for f, v in fmt.items() if v.get()]
+        if not formats:
+            messagebox.showwarning("Generate report", "Tick at least one format.")
+            return
+        out = out_var.get().strip() or default_out(paths["footprint"])
+        out_var.set(out)
+        run_btn.configure(state="disabled")
+
+        def work():
+            try:
+                results.put(("done", generate(paths, out, formats, lambda m: results.put(("msg", m)))))
+            except Exception as e:
+                results.put(("error", e))
+        threading.Thread(target=work, daemon=True).start()
+
+    def poll():
+        try:
+            while True:
+                kind, val = results.get_nowait()
+                if kind == "msg":
+                    say(val)
+                elif kind == "done":
+                    for f, p in val.items():
+                        say(f"{f}: {p}")
+                    say("Finished.")
+                    run_btn.configure(state="normal")
+                    open_btn.configure(state="normal")
+                else:
+                    say(f"FAILED: {val}")
+                    messagebox.showerror("Generate report", str(val))
+                    run_btn.configure(state="normal")
+        except queue.Empty:
+            pass
+        root.after(200, poll)
+
+    run_btn.configure(command=start)
+    root.after(200, poll)
+    root.mainloop()
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Combine footprint and reference F9P logs into the turbine test report.")
+    ap.add_argument("--folder", help="data folder; picks the newest files that use the logger's naming")
+    ap.add_argument("--footprint")
+    ap.add_argument("--reference")
+    ap.add_argument("--baseline-footprint", dest="base_fp")
+    ap.add_argument("--baseline-reference", dest="base_rf")
+    ap.add_argument("--site")
+    ap.add_argument("--out")
+    ap.add_argument("--formats", default="docx,pdf,html")
+    a = ap.parse_args(argv)
+    if not (a.folder or a.footprint):
+        return gui()
+    paths = find_in_folder(a.folder) if a.folder else {}
+    paths.update({k: v for k, v in dict(footprint=a.footprint, reference=a.reference, base_fp=a.base_fp, base_rf=a.base_rf, site=a.site).items() if v})
+    if not paths.get("footprint") or not paths.get("reference"):
+        ap.error("need a footprint file and a reference file (use --folder, or --footprint and --reference)")
+    out = a.out or default_out(paths["footprint"])
+    for f, p in generate(paths, out, a.formats.split(",")).items():
+        print(f"{f}: {p}")
+
+
+if __name__ == "__main__":
+    main()

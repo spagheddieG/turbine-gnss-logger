@@ -1,0 +1,146 @@
+"""End-to-end checks against the simulated receiver. Run: python -m unittest discover tests"""
+import glob
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from turbine_gnss import analysis, f9p_config, report, simulator, ubx
+from turbine_gnss.geom import Turbine
+from turbine_gnss.link import ReceiverLink
+
+
+class Framing(unittest.TestCase):
+    def test_known_frame(self):
+        # MON-VER poll, as documented by u-blox
+        self.assertEqual(ubx.frame(ubx.MON_VER), bytes.fromhex("b5620a0400000e34"))
+
+    def test_stream_resyncs(self):
+        s = ubx.UbxStream()
+        good = ubx.frame(ubx.ACK_ACK, b"\x06\x8a")
+        bad = bytearray(good)
+        bad[-1] ^= 0xFF
+        got = s.feed(b"$GNGGA,junk\r\n" + good[:5]) + s.feed(good[5:] + bytes(bad) + good)
+        self.assertEqual([k for k, _ in got], [ubx.ACK_ACK, ubx.ACK_ACK])
+        self.assertEqual(s.bad_checksums, 1)
+        self.assertTrue(s.nmea_seen)
+
+    def test_valset_roundtrip(self):
+        items = f9p_config.plan_items(5)
+        payload = f9p_config.valset(items)[6:-2]
+        self.assertEqual(f9p_config.parse_valget(payload), dict(items))
+        self.assertEqual(dict(items)["CFG_RATE_MEAS"], 200)
+        self.assertEqual(dict(items)["CFG_MSGOUT_UBX_NAV_SAT_USB"], 5)
+
+
+class Slips(unittest.TestCase):
+    def test_lock_reset_counts_once(self):
+        n = 50
+        lock = np.minimum(np.arange(n) * 200, 64500)
+        lock[30:] = np.arange(n - 30) * 200  # one reset
+        raw = dict(tk=np.arange(n) * 200, gnss=np.zeros(n, "u1"), sv=np.ones(n, "u1"), sig=np.zeros(n, "u1"), lock=lock)
+        self.assertEqual(int(analysis.find_slips(raw).sum()), 1)
+
+    def test_long_gap_is_not_a_slip(self):
+        tk = np.r_[np.arange(10) * 200, 60000 + np.arange(10) * 200]
+        lock = np.r_[np.arange(10) * 200 + 5000, np.arange(10) * 200]
+        raw = dict(tk=tk, gnss=np.zeros(20, "u1"), sv=np.ones(20, "u1"), sig=np.zeros(20, "u1"), lock=lock)
+        self.assertEqual(int(analysis.find_slips(raw).sum()), 0)
+
+
+class Geometry(unittest.TestCase):
+    def test_masks(self):
+        t = Turbine(80, 180, 90, 110)
+        rotor, tower = t.masks([180, 180, 0, 180], [t.hub_el, 10, 45, 80])
+        self.assertEqual(rotor.tolist(), [True, False, False, False])
+        self.assertEqual(tower.tolist(), [False, True, False, False])
+
+
+class Logger(unittest.TestCase):
+    def test_connect_configure_log(self):
+        link = ReceiverLink()
+        ok, msg = link.open("DEMO: simulated receiver (footprint)")
+        self.assertTrue(ok, msg)
+        ok, lines = link.configure(5, persist=False)
+        self.assertTrue(ok, lines)
+        with tempfile.TemporaryDirectory() as d:
+            path = link.start_log(d, "main", "footprint")
+            time.sleep(3)
+            link.add_field_note("15.4", "200", "SSW", "test")
+            link.stop_log()
+            link.close()
+            ds = analysis.load_ubx(path)
+            self.assertGreater(len(ds.epochs), 8)
+            self.assertEqual(ds.rate_hz, 5)
+            self.assertEqual(ds.ver["fw"], "HPG 1.32")
+            self.assertEqual(len(ds.fieldlog), 1)
+            with open(path[:-4] + ".json") as fh:
+                self.assertEqual(json.load(fh)["epoch_gaps"], 0)
+
+
+class Headless(unittest.TestCase):
+    def test_headless_run_and_folder_layout(self):
+        import datetime
+        import shutil
+        from turbine_gnss import headless, report_gui
+        with tempfile.TemporaryDirectory() as d:
+            _, args = headless.parse(["--headless", "--role", "reference", "--port", "demo", "--out", d,
+                                      "--duration", "0.05", "--no-flash", "--antenna-height", "1.5"])
+            self.assertEqual(headless.run(args), 0)
+            day = os.path.join(d, datetime.datetime.now().strftime("%Y-%m-%d"))
+            files = sorted(os.listdir(os.path.join(day, "main")))
+            self.assertEqual([f.rsplit(".", 1)[1] for f in files], ["json", "ubx"])
+            self.assertIn("_main_reference_", files[0])
+            with open(os.path.join(day, "main", files[0])) as fh:
+                meta = json.load(fh)
+            self.assertEqual((meta["role"], meta["antenna_height_m"], meta["persisted"]), ("reference", 1.5, False))
+            # the report tool finds files in the dated layout and puts the report beside the session folders
+            fake = os.path.join(day, "main", files[1].replace("reference", "footprint"))
+            shutil.copy(os.path.join(day, "main", files[1]), fake)
+            found = report_gui.find_in_folder(d)
+            self.assertEqual(found["footprint"], fake)
+            self.assertTrue(found["reference"].endswith(files[1]))
+            self.assertEqual(report_gui.default_out(fake), os.path.join(day, "report"))
+
+    def test_role_is_required(self):
+        from turbine_gnss import headless
+        _, args = headless.parse(["--headless", "--port", "demo"])
+        self.assertEqual(headless.run(args), 2)
+
+
+class Report(unittest.TestCase):
+    def test_simulated_test_end_to_end(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = simulator.write_demo(d, minutes=6, baseline_minutes=3)
+            with open(p["site"]) as fh:
+                site = json.load(fh)
+            out = report.run(p["footprint"], p["reference"], site, os.path.join(d, "report"),
+                             p["baseline_footprint"], p["baseline_reference"], progress=lambda m: None)
+            for fmt in ("html", "docx", "pdf"):
+                self.assertGreater(os.path.getsize(out[fmt]), 20000, fmt)
+            with open(out["metrics"]) as fh:
+                m = json.load(fh)
+            f, r = m["footprint"], m["reference"]
+            # the simulator degrades the footprint site; the analysis must see it
+            self.assertGreater(f["slips_L1"] + f["slips_L2"], r["slips_L1"] + r["slips_L2"])
+            self.assertLess(f["cno_rotor_L1"], r["cno_rotor_L1"] - 0.8)
+            self.assertGreater(f["mp_rotor_L1"], 1.5 * r["mp_rotor_L1"])
+            self.assertAlmostEqual(r["mp_L1"], 0.46, delta=0.08)   # simulator's multipath level, recovered from MP1
+            self.assertAlmostEqual(m["blade"]["peak_hz"], 0.65, delta=0.06)
+            self.assertGreater(m["blade"]["ratio"], 8)
+            self.assertEqual(len(glob.glob(os.path.join(d, "report", "figures", "*.png"))), 7)
+            # the reference file was written with three epochs missing
+            rf = analysis.load_ubx(p["reference"])
+            t0, t1 = analysis.common_window(analysis.load_ubx(p["footprint"]), rf)
+            integ = analysis.integrity(rf, t0, t1)
+            self.assertEqual(integ["expected"] - integ["logged"], 3)
+            self.assertEqual([n for _, n in integ["gaps"]], [3])
+
+
+if __name__ == "__main__":
+    unittest.main()

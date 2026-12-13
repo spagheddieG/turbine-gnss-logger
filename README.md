@@ -1,0 +1,142 @@
+# Wind turbine GNSS field test tools
+
+Two tools for the test plan: a logger that configures a u-blox F9P and records one `.ubx` file with a live display, and a report generator that combines the footprint and reference files into the test report (Word, PDF and HTML).
+
+**Status: tested only against the built-in simulated receiver, on Linux.** Neither tool has been run against real F9P hardware yet. Do the bench check below before relying on it in the field.
+
+## Install
+
+Python 3.9 or newer on Windows, macOS or Linux.
+
+```
+pip install -r requirements.txt
+```
+
+On Linux, tkinter may need a system package (`sudo apt install python3-tk`), and your user needs serial port access (`sudo usermod -aG dialout $USER`, then log out and in).
+
+## 1. Logger
+
+```
+python f9p_logger.py
+```
+
+1. **Connect.** Pick the receiver's port (u-blox devices are listed first) and press Connect. Baud `auto` tries the common speeds. The two `DEMO` ports are simulated receivers for practice.
+2. **Configure.** "Apply test configuration" sends the plan's section 5 settings, then reads every setting back and reports any mismatch. It sets GPS, Galileo, GLONASS and BeiDou on L1/L2, SBAS off, 5 Hz, UBX only, on both the USB and UART1 ports, and raises UART1 to 460800 baud. "Save to receiver flash" (on by default) keeps the settings through a power cycle; untick it to change RAM only.
+3. **Session.** Choose baseline or main, the receiver's role (footprint or reference), antenna details and a folder. For the footprint receiver you can enter the turbine's distance, bearing, hub height and rotor diameter; the rotor outline then appears on the sky view and is passed to the report.
+4. **Start logging.** Watch the status banner: green means logging with no gaps; amber means gaps or receiver overruns were seen.
+5. **Field log.** Enter the stopwatch time for 10 blade passes, nacelle heading, wind and notes; each entry is stamped in UTC.
+
+Every value you measure by hand (antenna height, distance and bearing to the tower, hub height, rotor diameter, blade-pass timing, nacelle heading, wind) has a **?** icon. Hover over it, or click it on a touch screen, to see how to measure that value and how accurate it needs to be.
+
+**Open data folder** (top bar, and **Open** beside the folder box) opens the session folder in Explorer, Finder or the Linux file manager, creating it first if needed.
+
+### Without a screen (Raspberry Pi, SSH)
+
+```
+python f9p_logger.py --headless --role reference --session main --duration 120
+```
+
+This finds the receiver, applies and verifies the configuration, logs, and prints a status line every 10 seconds. Stop it with Ctrl+C (or `kill`); the file is closed cleanly either way. The logger also switches to this mode by itself when there is no display. `python f9p_logger.py --help` lists every option.
+
+| Option | Meaning |
+| --- | --- |
+| `--role footprint\|reference` | Which receiver this is (required) |
+| `--session baseline\|main` | Default `main` |
+| `--port` | Default `auto`: the u-blox USB device, or the only serial device. `demo` runs the simulated receiver |
+| `--duration MIN` | Stop after this many minutes; default runs until stopped |
+| `--out DIR` | Data folder; default `~/turbine_test_data` |
+| `--no-flash` | Do not save the configuration to receiver flash |
+| `--no-configure` | Log what the receiver already sends |
+| `--antenna-height`, `--antenna` | Recorded in the session's `.json` |
+| `--distance`, `--bearing`, `--hub`, `--rotor` | Turbine geometry for the footprint receiver |
+
+The exit code is 0 for a clean session, 1 if epochs were lost, and 2 to 4 if it could not connect, configure or keep receiving. There is no field-log entry in headless mode; use the GUI at the footprint site, or write the entries into the site file.
+
+Raspberry Pi setup (headless needs only numpy and pyserial):
+
+```
+sudo apt install python3-numpy python3-serial git
+sudo usermod -aG dialout $USER     # then log out and in
+git clone https://github.com/spagheddieG/turbine-gnss-logger.git
+cd turbine-gnss-logger
+python3 f9p_logger.py --headless --role reference --port demo --duration 1    # dry run, simulated receiver
+```
+
+### Where the files go
+
+Both modes sort files into the data folder by local date and session:
+
+```
+turbine_test_data/
+  2026-12-10/
+    baseline/   20261210_141000_baseline_footprint_<id>.ubx  .json
+                20261210_141000_baseline_reference_<id>.ubx  .json
+    main/       20261210_150000_main_footprint_<id>.ubx  .json  _fieldlog.csv
+                20261210_150000_main_reference_<id>.ubx  .json
+    site.json   (you add this)
+    report/     (written by make_report.py)
+```
+
+Each machine produces the same layout, so after the test copy one machine's dated folder into the other's and the two merge. Then run `python make_report.py --folder turbine_test_data/2026-12-10`.
+
+Each session writes three files that share a name such as `20261210_150000_main_footprint_<receiver id>`:
+
+| File | Contents |
+| --- | --- |
+| `.ubx` | Every byte the receiver sent |
+| `.json` | Receiver ID, firmware, configuration, start and stop times, gap and overrun counts |
+| `_fieldlog.csv` | Field log entries |
+
+## 2. Report generator
+
+```
+python make_report.py
+```
+
+opens a window. "Fill from a data folder" finds the newest files that use the logger's names, in that folder or its subfolders; or browse to each file. From a terminal:
+
+```
+python make_report.py --folder DATA_FOLDER
+python make_report.py --footprint A.ubx --reference B.ubx --baseline-footprint C.ubx --baseline-reference D.ubx --site site.json --out report
+```
+
+Copy the logger's `.json` and `_fieldlog.csv` files along with each `.ubx` file; the report reads them.
+
+**Site file.** Copy `site_example.json` to `site.json` in the data folder and fill it in. It holds what the receivers cannot know: personnel, weather, turbine model and geometry, deviations from the plan. `reference_llh` is `[latitude, longitude, ellipsoidal height]` for each antenna from PPP or a survey; leave it `null` to measure position error about each session's mean (scatter only, no bias).
+
+**Baseline.** Give both baseline files to get the "Baseline difference" column. A main-session difference is called attributable only when it is more than twice the baseline difference. Without a baseline the report says so and attributes nothing.
+
+**Output.** `turbine_gnss_report_<date>.docx`, `.pdf` and `.html`, a `figures` folder, and `metrics.json` with every number in the report. The text is generated from the data by fixed rules. Paragraphs marked `[Engineer]` need a person: interpretation, conclusions for the customer, and deviations.
+
+## Try it without hardware
+
+```
+python -m turbine_gnss.simulator --out demo_data --minutes 30
+python make_report.py --folder demo_data
+python -m unittest discover tests
+```
+
+The simulator writes real UBX frames with invented content. Its turbine effects are chosen by hand and say nothing about what a real test will find. Reports built from simulated files are marked "SIMULATED DATA".
+
+## Bench check before the field (plan section 6.1)
+
+These are the things the simulator cannot prove:
+
+1. The receiver acknowledges the configuration and the read-back passes. If "MON-SPAN is not supported" appears, the firmware is older and the RF spectrum figure will be missing.
+2. Logging for 10 minutes shows 5 Hz, zero gaps and zero overruns. If the receiver is on a USB-serial bridge to UART1, confirm the link still works after the tool raises the speed to 460800 baud.
+3. Running the report tool on two bench files produces sensible C/N0, satellite counts and position scatter.
+4. Cycle slip counts and multipath values look plausible for an open-sky antenna. The slip detector counts carrier lock-time resets; the multipath metric uses dual-frequency code-minus-carrier combinations.
+
+## How the metrics are computed
+
+| Metric | Method |
+| --- | --- |
+| C/N0, signals tracked | RXM-RAWX, signals at or above 5 degrees elevation, split into the L1 band and the L2 band (L2C, L2OF, E5b, B2I) |
+| Cycle slips | A signal's lock time restarting between samples no more than 10 s apart |
+| Code multipath | MP1 and MP2 combinations, mean removed per continuous arc of at most 15 minutes, arcs under 30 s dropped |
+| Behind rotor / tower | Line of sight within the rotor disc's angular radius of the hub, or within the tower's width below the hub, from the entered geometry. Rotor yaw is not modelled: the disc is treated as face-on |
+| Blade modulation | Welch spectrum of L1 C/N0 for the satellite longest behind the rotor; "detected" when the strongest peak between 0.2 and 2 Hz is more than 8 times the median |
+| Position, velocity | NAV-PVT against the reference coordinate; a static antenna's true velocity is zero |
+| Data integrity | Gaps in RXM-RAWX epochs; MON-COMMS overrun counters |
+
+Both receivers are compared over the time window they have in common.

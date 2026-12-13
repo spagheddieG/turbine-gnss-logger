@@ -1,0 +1,27 @@
+{
+  "test": {
+    "title": "Wind Turbine GNSS Field Test Report",
+    "personnel": "Name (footprint site), Name (reference site)",
+    "weather": "Overcast, 4 C, wind SSW 8 m/s",
+    "deviations": []
+  },
+  "turbine": {
+    "model": "Manufacturer and model",
+    "hub_height_m": 90,
+    "rotor_diameter_m": 110,
+    "tower_diameter_m": 4,
+    "tower_lat": 0.0,
+    "tower_lon": 0.0
+  },
+  "footprint": {
+    "distance_to_tower_m": 80,
+    "bearing_to_tower_deg": 180,
+    "antenna_height_m": 1.5,
+    "reference_llh": null
+  },
+  "reference": {
+    "distance_from_turbine_km": 2.4,
+    "antenna_height_m": 1.5,
+    "reference_llh": null
+  }
+}
