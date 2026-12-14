@@ -1,6 +1,40 @@
 # Wind turbine GNSS field test tools
 
-Two tools for the test plan: a logger that configures a u-blox F9P and records one `.ubx` file with a live display, and a report generator that combines the footprint and reference files into the test report (Word, PDF and HTML).
+Tools for a field study of one question: **does a wind turbine degrade GNSS signals and navigation solutions for a receiver operating close to it?**
+
+## What this is about
+
+A wind turbine is a large metal structure with blades that sweep across the sky. For a GNSS receiver nearby, that could block or weaken satellite signals, modulate them every time a blade passes, cause cycle slips and multipath, and in the end move the position solution. This project measures how much of that actually happens.
+
+### The study
+
+Two identical u-blox ZED-F9P receivers log raw L1/L2 data at the same time:
+
+- the **footprint** receiver sits close to the turbine (within about 300 ft);
+- the **reference** receiver sits about a mile away under open sky.
+
+Because both see the same satellites at the same moment, with nearly the same atmosphere and the same orbit and clock errors, whatever differs between the two logs comes from the local surroundings. Before the main session, both receivers run side by side for a **baseline**, which shows how much two units differ when nothing separates them. A difference in the main session counts as an effect of the site only when it is more than twice the baseline difference.
+
+The study is a characterization: it reports what was observed and how large it was. There are no pass/fail criteria. Positioning is standalone (no RTK or other corrections).
+
+### The four questions
+
+1. Does the turbine block or weaken satellite signals?
+2. Does the rotating rotor modulate the signals at the blade-passing rate?
+3. Does the turbine increase cycle slips, loss of lock or code multipath?
+4. Do any of these change position, velocity or the receiver's reported accuracy?
+
+### What is in this repository
+
+| Tool | Command | What it does |
+| --- | --- | --- |
+| Logger | `f9p_logger.py` | Connects to an F9P, applies and verifies the test configuration, and records one raw `.ubx` file per session. Runs as a window with live plots, or headless on a Raspberry Pi. Sorts files by date and session |
+| Report generator | `make_report.py` | Reads the footprint, reference and baseline files, computes the comparison metrics and figures, and writes the test report as Word, PDF and HTML |
+| Simulator | `python -m turbine_gnss.simulator` | Writes a complete fictitious test, so both tools can be tried without hardware |
+
+No measurements of the turbine are required. If its position and size are known, the report splits results into signals that passed behind the rotor and the rest. If nothing is known, the report finds the affected signals from the data, by searching for blade-rate modulation that the reference receiver does not see.
+
+An example report, generated from simulated data, is in `sample_report/`.
 
 **Status: tested only against the built-in simulated receiver, on Linux.** Neither tool has been run against real F9P hardware yet. Do the bench check below before relying on it in the field.
 
