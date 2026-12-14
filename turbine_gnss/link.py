@@ -186,7 +186,10 @@ class ReceiverLink:
         if key == ubx.NAV_PVT:
             d = ubx.decode_pvt(p)
             lv.pvt = d
-            if lv.last_itow is not None:
+            # Before the receiver knows the date and time (bits 0 and 1), iTOW is a free-running count that
+            # jumps once time is acquired; comparing across that jump reports days of lost epochs.
+            timed = d["valid"] & 3 == 3
+            if timed and lv.last_itow is not None:
                 step = (d["itow"] - lv.last_itow) % 604800000
                 if lv.rate_hz is None and 0 < step <= 1000:
                     lv.rate_hz = round(1000 / step)
@@ -194,7 +197,7 @@ class ReceiverLink:
                 if step > 1.5 * nominal:
                     lv.gaps += 1
                     lv.missing += int(round(step / nominal)) - 1
-            lv.last_itow = d["itow"]
+            lv.last_itow = d["itow"] if timed else None
             lv.epochs += 1
             if d["fix"] >= 2:
                 lv.positions.append((d["lat"], d["lon"], d["height"]))

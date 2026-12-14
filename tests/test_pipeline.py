@@ -2,6 +2,7 @@
 import glob
 import json
 import os
+import struct
 import sys
 import tempfile
 import time
@@ -51,6 +52,18 @@ class Slips(unittest.TestCase):
         lock = np.r_[np.arange(10) * 200 + 5000, np.arange(10) * 200]
         raw = dict(tk=tk, gnss=np.zeros(20, "u1"), sv=np.ones(20, "u1"), sig=np.zeros(20, "u1"), lock=lock)
         self.assertEqual(int(analysis.find_slips(raw).sum()), 0)
+
+
+class Gaps(unittest.TestCase):
+    def test_time_acquisition_jump_is_not_a_gap(self):
+        link = ReceiverLink()
+        # (iTOW ms, NAV-PVT valid flags): cold start as seen on a real F9P, then one real missed epoch
+        for itow, valid in [(400, 0xF0), (600, 0xF0), (161641310, 0xF6), (161647400, 0xF7), (161647600, 0xF7),
+                            (161648000, 0xF7)]:
+            f = [0] * len(struct.unpack(ubx.PVT_FMT, bytes(92)))
+            f[0], f[7], f[29] = itow, valid, bytes(4)
+            link._handle(ubx.NAV_PVT, struct.pack(ubx.PVT_FMT, *f), 0.0)
+        self.assertEqual((link.live.epochs, link.live.gaps, link.live.missing), (6, 1, 1))
 
 
 class Geometry(unittest.TestCase):
