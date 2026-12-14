@@ -103,7 +103,7 @@ Every value you measure by hand (antenna height, distance and bearing to the tow
 python f9p_logger.py --headless --role reference --session main --duration 120
 ```
 
-This finds the receiver, applies and verifies the configuration, logs, and prints a status line every 10 seconds. Stop it with Ctrl+C (or `kill`); the file is closed cleanly either way. The logger also switches to this mode by itself when there is no display. `python f9p_logger.py --help` lists every option.
+This finds the receiver, applies and verifies the configuration, logs, and prints a status line every 10 seconds. Stop it with Ctrl+C (or `kill`); the file is closed cleanly either way. A dropped SSH session also stops it and closes the file, so to keep recording through a disconnect, run it inside `tmux` or with `nohup`. The logger also switches to this mode by itself when there is no display. `python f9p_logger.py --help` lists every option.
 
 | Option | Meaning |
 | --- | --- |

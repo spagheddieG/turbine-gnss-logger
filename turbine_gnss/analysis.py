@@ -38,6 +38,12 @@ class Dataset:
         return out
 
 
+def valid_fix(fix, flags):
+    """NAV-PVT fixes usable as a position: 2D, 3D or GNSS+DR, and marked gnssFixOK. The receiver also
+    reports a fix type for solutions it has rejected, which can be hundreds of metres off."""
+    return np.isin(fix, (2, 3, 4)) & ((np.asarray(flags).astype(int) & 1) == 1)
+
+
 def _read_sidecars(path):
     base = os.path.splitext(path)[0]
     meta, log = {}, []
@@ -278,7 +284,7 @@ def metrics(ds, turbine=None, ref_llh=None, affected=None):
     m["nused"], m["pdop"] = _mean(pvt["numsv"]), _mean(pvt["pdop"])
     m["fix"] = float(100 * np.mean((pvt["fix"] == 3) & ((pvt["flags"].astype(int) & 1) == 1))) if len(pvt["tk"]) else float("nan")
     m["ref_is_mean"] = ref_llh is None
-    good = pvt["fix"] >= 2
+    good = valid_fix(pvt["fix"], pvt["flags"])
     ref = ref_llh if ref_llh is not None else (np.mean(pvt["lat"][good]), np.mean(pvt["lon"][good]), np.mean(pvt["h"][good]))
     e, n, u = llh_to_enu(pvt["lat"], pvt["lon"], pvt["h"], ref)
     h = np.hypot(e, n)[good]

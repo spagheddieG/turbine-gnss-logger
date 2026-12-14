@@ -2,7 +2,9 @@
 import glob
 import json
 import os
+import signal
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -66,6 +68,17 @@ class Gaps(unittest.TestCase):
         self.assertEqual((link.live.epochs, link.live.gaps, link.live.missing), (6, 1, 1))
 
 
+class BadFixes(unittest.TestCase):
+    def test_rejected_fixes_do_not_count_as_position_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            ds = analysis.load_ubx(simulator.write_demo(d, minutes=2, baseline_minutes=1)["footprint"])
+        before = analysis.metrics(ds)[0]
+        ds.pvt["lat"][:20] += 0.01     # about 1 km off, fix type still 3D
+        ds.pvt["flags"][:20] = 0       # but not gnssFixOK
+        after = analysis.metrics(ds)[0]
+        self.assertAlmostEqual(after["h_rms"], before["h_rms"], delta=0.2)
+
+
 class Geometry(unittest.TestCase):
     def test_masks(self):
         t = Turbine(80, 180, 90, 110)
@@ -119,6 +132,23 @@ class Headless(unittest.TestCase):
             self.assertEqual(found["footprint"], fake)
             self.assertTrue(found["reference"].endswith(files[1]))
             self.assertEqual(report_gui.default_out(fake), os.path.join(day, "report"))
+
+    @unittest.skipUnless(hasattr(signal, "SIGHUP"), "no SIGHUP on this platform")
+    def test_hangup_closes_the_session(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with tempfile.TemporaryDirectory() as d:
+            p = subprocess.Popen([sys.executable, "f9p_logger.py", "--headless", "--role", "reference", "--port", "demo",
+                                  "--out", d, "--no-flash"], cwd=root, stdout=subprocess.PIPE, text=True)
+            self.addCleanup(p.kill)
+            for line in p.stdout:
+                if "Stop with Ctrl+C" in line:
+                    break
+            time.sleep(1)
+            p.stdout.close()                  # the terminal goes away...
+            p.send_signal(signal.SIGHUP)      # ...and the shell hangs up
+            self.assertEqual(p.wait(15), 0)
+            with open(glob.glob(os.path.join(d, "*", "main", "*.json"))[0]) as fh:
+                self.assertIsNotNone(json.load(fh)["stop_utc"])
 
     def test_role_is_required(self):
         from turbine_gnss import headless

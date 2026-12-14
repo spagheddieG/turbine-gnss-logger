@@ -42,7 +42,11 @@ def has_display():
 
 
 def say(text):
-    print(time.strftime("%H:%M:%S ", time.gmtime()) + text, flush=True)
+    try:
+        print(time.strftime("%H:%M:%S ", time.gmtime()) + text, flush=True)
+    except OSError:   # terminal gone (dropped SSH session); the log still has to be closed
+        # send the rest to nowhere, or flushing at exit fails and changes the exit code
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
 
 
 def status_line(link):
@@ -82,6 +86,9 @@ def run(a):
         stop["flag"] = True
     signal.signal(signal.SIGINT, on_signal)
     signal.signal(signal.SIGTERM, on_signal)
+    # a dropped SSH session closes the files cleanly; under nohup (SIGHUP ignored) it keeps recording
+    if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+        signal.signal(signal.SIGHUP, on_signal)
 
     try:
         ok, msg = link.open(port, a.baud)

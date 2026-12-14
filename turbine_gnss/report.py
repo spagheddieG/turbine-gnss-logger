@@ -87,7 +87,7 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
     geom = "measured" if sf.get("distance_to_tower_m") not in (None, "") and sf.get("bearing_to_tower_deg") not in (None, "") else None
     if geom is None and all(st.get(k) not in (None, "") for k in ("tower_lat", "tower_lon", "hub_height_m", "rotor_diameter_m")):
         # distance and bearing from the turbine's published coordinates and the antenna's own position
-        good = fp.pvt["fix"] >= 2
+        good = analysis.valid_fix(fp.pvt["fix"], fp.pvt["flags"])
         ant = tuple(sf["reference_llh"]) if sf.get("reference_llh") else (float(fp.pvt["lat"][good].mean()), float(fp.pvt["lon"][good].mean()), float(fp.pvt["h"][good].mean()))
         e, n, _ = llh_to_enu(float(st["tower_lat"]), float(st["tower_lon"]), ant[2], ant)
         sf["distance_to_tower_m"], sf["bearing_to_tower_deg"] = round(float(np.hypot(e, n)), 1), round(float(np.degrees(np.arctan2(e, n)) % 360), 1)

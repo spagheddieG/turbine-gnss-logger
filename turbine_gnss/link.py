@@ -199,7 +199,7 @@ class ReceiverLink:
                     lv.missing += int(round(step / nominal)) - 1
             lv.last_itow = d["itow"] if timed else None
             lv.epochs += 1
-            if d["fix"] >= 2:
+            if d["fix"] in (2, 3, 4) and d["flags"] & 1:   # rejected fixes (not gnssFixOK) stay off the plot
                 lv.positions.append((d["lat"], d["lon"], d["height"]))
         elif key == ubx.RXM_RAWX:
             hdr, meas = ubx.decode_rawx(p)
