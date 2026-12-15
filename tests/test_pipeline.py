@@ -2,6 +2,7 @@
 import glob
 import json
 import os
+import re
 import signal
 import struct
 import subprocess
@@ -183,6 +184,21 @@ class Report(unittest.TestCase):
             integ = analysis.integrity(rf, t0, t1)
             self.assertEqual(integ["expected"] - integ["logged"], 3)
             self.assertEqual([n for _, n in integ["gaps"]], [3])
+
+
+class QuietData(unittest.TestCase):
+    def test_no_effect_found_is_not_blamed_on_a_turbine(self):
+        with tempfile.TemporaryDirectory() as d:
+            # the baseline pair sits away from the turbine, and 25 s is too short for any multipath arc
+            p = simulator.write_demo(d, minutes=2, baseline_minutes=25 / 60)
+            out = report.run(p["baseline_footprint"], p["baseline_reference"], {}, os.path.join(d, "report"),
+                             formats=("html",), progress=lambda m: None)
+            with open(out["html"], encoding="utf-8") as fh:
+                html = fh.read()
+        self.assertNotRegex(re.sub(r"data:[^\"']*", "", html), r"\bnan\b")   # embedded images are not text
+        self.assertNotIn("(Figure 3)", html)
+        self.assertNotIn("attributed to the turbine on three grounds", html)
+        self.assertIn("no effect is attributed to the turbine", html)
 
 
 class NoTurbineMeasurements(unittest.TestCase):
