@@ -289,7 +289,7 @@ class ReceiverLink:
             else:
                 return False, ["The receiver rejected the configuration (no acknowledgement). Nothing is guaranteed to have changed."]
         lines.append(f"Applied {len(items)} settings: {f9p_config.describe(rate_hz)}.")
-        span = f9p_config.span_items(rate_hz)
+        span = f9p_config.span_items()
         if self._valset(span, layers):
             items += span
         else:

@@ -183,7 +183,24 @@ The data-driven search runs in every mode, and on the baseline pair as a control
 
 **Baseline.** Give both baseline files to get the "Baseline difference" column. A main-session difference is called attributable only when it is more than twice the baseline difference. Without a baseline the report says so and attributes nothing.
 
-**Output.** `turbine_gnss_report_<date>.docx`, `.pdf` and `.html`, a `figures` folder, and `metrics.json` with every number in the report. The text is generated from the data by fixed rules. Paragraphs marked `[Engineer]` need a person: interpretation, conclusions for the customer, and deviations.
+**Output.** `turbine_gnss_report_<date>.docx`, `.pdf` and `.html`, a `figures` folder, and `metrics.json` with every number in the report. The text is generated from the data by fixed rules. Paragraphs marked `[Engineer]` need a person: interpretation, conclusions for the customer, and deviations. Appendices A and B show each receiver's own data (see below).
+
+**One receiver.** Give only one main-session file (just `--footprint` or just `--reference`, or one file in the window) to get a single-receiver data report, `gnss_single_report_<date>`. It makes no comparison and draws no conclusion about a turbine. It covers the test record, data integrity with a count of every logged message against its configured rate, the metrics table, and figures of everything the receiver logged:
+
+- C/N0 along each satellite's sky track, and where cycle slips happened
+- C/N0 of every satellite against time, per band
+- C/N0 against elevation, and its distribution per constellation
+- Satellites tracked (by constellation) and used, raw signals per epoch, and fix type
+- DOP (G, P, H, V, T) against time
+- Position scatter and components, actual error against reported hAcc/vAcc, and velocity
+- Code multipath against elevation and time
+- Receiver clock bias and drift
+- RF front end: AGC, noise and jamming indicator per RF block
+- RF spectrum over time (waterfall) and its mean with the min-to-max envelope
+
+```
+python make_report.py --reference B.ubx --site site.json --out report
+```
 
 ## Try it without hardware
 

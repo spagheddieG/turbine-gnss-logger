@@ -333,6 +333,10 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
               ("", "Reference coordinates: " + ("supplied in the site file" if not (mf["ref_is_mean"] or mr["ref_is_mean"]) else "session mean position (scatter only)") + "."),
               ("", "[Engineer] Attach site photos, sky-view photos and the scanned field log sheets.")]
     B.append(("ul", files))
+    for letter, (label, ds, arr, m) in zip("AB", (("footprint", fpt, af, mf), ("reference", rft, ar, mr))):
+        B.append(("h2", f"Appendix {letter}. {label.capitalize()} receiver data"))
+        for i, (path, cap) in enumerate(figures.data_figures(ds, arr, m, figdir, label, stamp), start=1):
+            B.append(("img", path, f"Figure {letter}{i}. {cap}"))
 
     with open(os.path.join(out_dir, "metrics.json"), "w") as f:
         json.dump(dict(footprint=mf, reference=mr, difference=d, baseline_difference=bd, blade=dict(sat=blade["sat"], peak_hz=blade["peak"], ratio=blade["ratio"]) if blade else None,
@@ -341,6 +345,123 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
                        window_utc=[start.isoformat(), stop.isoformat()]), f, indent=1, default=str)
     out = {}
     stem = os.path.join(out_dir, f"turbine_gnss_report_{start:%Y%m%d}")
+    for fmt, fn in (("html", write_html), ("docx", write_docx), ("pdf", write_pdf)):
+        if fmt in formats:
+            progress(f"Writing {fmt.upper()}")
+            out[fmt] = fn(B, f"{stem}.{fmt}")
+    out["metrics"] = os.path.join(out_dir, "metrics.json")
+    return out
+
+
+# expected output per second for each message under the logger's configuration (None: event driven)
+MSG_RATE = {"RXM-RAWX": "rate", "NAV-PVT": "rate", "NAV-SAT": 1, "NAV-SIG": 1, "NAV-DOP": 1, "NAV-CLOCK": 1,
+            "MON-RF": 1, "MON-COMMS": 1, "MON-SPAN": 0.1, "RXM-SFRBX": None, "MON-VER": None}
+
+
+def run_single(path, site=None, out_dir="report", formats=("html", "docx", "pdf"), progress=print):
+    """One receiver, no comparison: what was logged and how good it was. Returns {format: path}."""
+    site = site or {}
+    os.makedirs(out_dir, exist_ok=True)
+    progress(f"Reading {os.path.basename(path)}")
+    full = analysis.load_ubx(path)
+    t0, t1 = int(full.raw["tk"].min()), int(full.raw["tk"].max())
+    ds = full.trim(t0, t1)   # records stamped before the receiver knew the time fall outside this window
+    progress("Computing metrics")
+    st = dict(site.get("site", {}) or site.get("footprint", {}) or site.get("reference", {}))
+    m, arr = analysis.metrics(ds, None, tuple(st["reference_llh"]) if st.get("reference_llh") else None)
+    integ = analysis.integrity(full, t0, t1)
+    stamp = "SIMULATED DATA" if ds.meta.get("simulated") else ""
+    progress("Drawing figures")
+    figdir = os.path.join(out_dir, "figures")
+    os.makedirs(figdir, exist_ok=True)
+    figs = figures.data_figures(ds, arr, m, figdir, "rx", stamp)
+
+    test = site.get("test", {})
+    tw = lambda d, k, default="not recorded": str(d.get(k)) if d.get(k) not in (None, "") else default
+    start, stop = ds.utc(t0), ds.utc(t1)
+    minutes = (t1 - t0) / 60000
+    rx = tw(ds.meta, "receiver_id", ds.name)
+    B = [("title", test.get("title") or "GNSS Receiver Data Report: single receiver")]
+    B.append(("meta", f"Data date {start:%d %B %Y} · generated {dt.datetime.now(dt.timezone.utc):%Y-%m-%d %H:%M} UTC by turbine_gnss {__version__}"))
+    if stamp:
+        B.append(("warn", "SIMULATED DATA. The input file came from the simulator. Every number and figure in this report is fictitious."))
+    B.append(("note", "One receiver only. This report describes what the receiver logged and how well it performed. It makes no comparison between sites and draws no conclusion about a turbine."))
+
+    B.append(("h2", "1. Summary"))
+    B.append(("ul", [
+        ("Session: ", f"{minutes:.1f} minutes of raw measurements from {_hm(start)} to {_hm(stop)} UTC at {ds.rate_hz:g} Hz, receiver {rx}."),
+        ("Completeness: ", f"{integ['logged']:,} of {integ['expected']:,} epochs logged, {len(integ['gaps'])} gap(s)."),
+        ("Signal: ", f"mean C/N0 {_num(m['cno_L1'], 1)} dB-Hz on L1 and {_num(m['cno_L2'], 1)} dB-Hz on L2, with {_num(m['ntrk_L1'], 1)} L1 and {_num(m['ntrk_L2'], 1)} L2 signals tracked per epoch."),
+        ("Solution: ", f"valid 3D fix {_num(m['fix'], 1)}% of epochs, {_num(m['nused'], 1)} satellites used on average, mean PDOP {_num(m['pdop'], 2)}."),
+        ("Position: ", f"horizontal RMS {_num(m['h_rms'], 2)} m and vertical RMS {_num(m['v_rms'], 2)} m about the "
+                       + ("supplied reference position." if not m["ref_is_mean"] else "session mean (scatter only; a constant bias would not show).")),
+        ("Tracking: ", f"{m['slipcount_L1'] + m['slipcount_L2']} cycle slips ({_num(m['slips_L1'], 0)} per hour on L1); code multipath RMS {_num(m['mp_L1'], 2)} m (MP1) and {_num(m['mp_L2'], 2)} m (MP2)."),
+        ("RF: ", f"jamming indicator mean {_num(m['jam_mean'], 1)}, max {_num(m['jam_max'], 0)} (0 to 255)."),
+    ]))
+
+    B.append(("h2", "2. Test record"))
+    B.append(("table", ["Item", "Value"], [
+        ("Data date", f"{start:%d %B %Y}"),
+        ("Personnel", tw(test, "personnel")),
+        ("Role recorded by the logger", tw(ds.meta, "role")),
+        ("Receiver ID", rx),
+        ("Module and firmware", f"{(ds.ver or {}).get('module') or tw(ds.meta, 'module')}, {(ds.ver or {}).get('fw') or tw(ds.meta, 'firmware')}"),
+        ("Antenna", tw(ds.meta, "antenna")),
+        ("Antenna height (m)", tw(st, "antenna_height_m", tw(ds.meta, "antenna_height_m"))),
+        ("Antenna position note", tw(st, "position_note")),
+        ("Receiver configuration", tw(ds.meta, "config")),
+        ("Configuration saved to flash", {True: "yes", False: "no (RAM only)"}.get(ds.meta.get("persisted"), "not recorded")),
+        ("Logger start / stop (UTC)", f"{tw(ds.meta, 'start_utc')} / {tw(ds.meta, 'stop_utc')}"),
+        ("Raw measurement window (UTC)", f"{_hm(start)} to {_hm(stop)}"),
+        ("Data file", f"{ds.name} ({os.path.getsize(path) / 1e6:.1f} MB)"),
+        ("Weather", tw(test, "weather")),
+    ]))
+
+    B.append(("h2", "3. Deviations from the plan"))
+    B.append(("ul", [("", x) for x in test["deviations"]]) if test.get("deviations") else ("p", "[Engineer] None recorded in the site file."))
+
+    B.append(("h2", "4. Data integrity"))
+    gaps = "0" if not integ["gaps"] else "; ".join(f"{n} epoch(s) at {_hm(t)}" for t, n in integ["gaps"][:5]) + (f"; and {len(integ['gaps']) - 5} more" if len(integ["gaps"]) > 5 else "")
+    B.append(("table", ["Check", "Result"], [
+        ("RXM-RAWX epochs in the file / with at least one signal", f"{full.msg_counts.get('RXM-RAWX', 0):,} / {integ['logged']:,}"
+         + ("" if full.msg_counts.get("RXM-RAWX", 0) == integ["logged"] else " (the rest came before the receiver tracked any signal)")),
+        ("Epochs expected / logged, first to last signal", f"{integ['expected']:,} / {integ['logged']:,}"),
+        ("Epoch gaps", gaps),
+        ("Receiver output overruns (MON-COMMS)", "not logged" if integ["overruns"] is None else str(integ["overruns"]) + (" (transmit buffer errors flagged)" if integ["tx_errors"] else "")),
+        ("Logger's own counts (epochs, gaps, overruns)", f"{tw(ds.meta, 'epochs')}, {tw(ds.meta, 'epoch_gaps')}, {tw(ds.meta, 'overruns')}"),
+    ]))
+    dur = (dt.datetime.fromisoformat(ds.meta["stop_utc"]) - dt.datetime.fromisoformat(ds.meta["start_utc"])).total_seconds() \
+        if ds.meta.get("start_utc") and ds.meta.get("stop_utc") else (t1 - t0) / 1000
+    inv = []
+    for name, n in sorted(full.msg_counts.items(), key=lambda kv: -kv[1]):
+        exp = MSG_RATE.get(name)
+        exp = ds.rate_hz if exp == "rate" else exp
+        inv.append((name, f"{n:,}", f"{n / dur:.2f}" if dur > 0 else "n/a", "event driven" if exp is None else f"{exp:g}",
+                    "" if exp is None or dur <= 0 else ("ok" if n >= 0.95 * exp * dur else "LOW")))
+    B.append(("p", f"Every message in the file, over the whole logging run ({dur / 60:.1f} minutes). \"LOW\" marks a message logged at under 95% of its configured rate."))
+    B.append(("table", ["Message", "Count", "Logged per second", "Configured per second", "Check"], inv))
+
+    B.append(("h2", "5. Results"))
+    B.append(("table", ["Metric", "Value"], [(lab, _cells(m, keys, dec)) for lab, keys, dec in ROWS]))
+    if m["ref_is_mean"]:
+        B.append(("note", "Position error is measured about the session's mean position because no reference coordinates were supplied. It shows scatter only."))
+
+    B.append(("h2", "6. Figures"))
+    for i, (p, cap) in enumerate(figs, start=1):
+        B.append(("img", p, f"Figure {i}. {cap}"))
+
+    B.append(("h2", "7. Method"))
+    B.append(("ul", [
+        ("", f"Analysis: turbine_gnss {__version__}. Metrics use the raw measurement window; records stamped before the receiver had valid time are left out."),
+        ("", f"Observations below {analysis.MIN_EL:g} degrees elevation are excluded. Cycle slips are carrier lock-time resets. Multipath is the dual-frequency code-minus-carrier combination with the mean removed per arc; arcs under 30 s are dropped."),
+        ("", "Position, velocity and reported-accuracy figures, and the PDOP and hAcc/vAcc metrics, use only epochs the receiver flagged as a valid fix (gnssFixOK). The DOP figure leaves out epochs with no solution."),
+    ]))
+
+    with open(os.path.join(out_dir, "metrics.json"), "w") as f:
+        json.dump(dict(receiver=m, integrity=dict(expected=integ["expected"], logged=integ["logged"], gaps=len(integ["gaps"]), overruns=integ["overruns"]),
+                       messages=full.msg_counts, window_utc=[start.isoformat(), stop.isoformat()]), f, indent=1, default=str)
+    out = {}
+    stem = os.path.join(out_dir, f"gnss_single_report_{start:%Y%m%d}")
     for fmt, fn in (("html", write_html), ("docx", write_docx), ("pdf", write_pdf)):
         if fmt in formats:
             progress(f"Writing {fmt.upper()}")

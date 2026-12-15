@@ -31,7 +31,7 @@ class Dataset:
     def trim(self, t0, t1):
         out = Dataset()
         out.__dict__.update(self.__dict__)
-        for name in ("raw", "pvt", "sat", "rf"):
+        for name in ("raw", "pvt", "sat", "rf", "dop", "clock", "span_t"):
             d = getattr(self, name)
             keep = (d["tk"] >= t0) & (d["tk"] <= t1)
             setattr(out, name, {k: v[keep] for k, v in d.items()})
@@ -63,8 +63,9 @@ def load_ubx(path, progress=None):
     ds.path, ds.name = path, os.path.basename(path)
     ds.meta, ds.fieldlog = _read_sidecars(path)
     ds.ver, ds.leap = None, 18
-    meas, meas_ms, pvt, sat, sat_ms, rf = [], [], [], [], [], []
+    meas, meas_ms, pvt, sat, sat_ms, rf, dop, clock, span_t = [], [], [], [], [], [], [], [], []
     span_sum, span_n, span_info = {}, {}, {}
+    ds.msg_counts = {}
     over, txerr = [], 0
     week, last_ms = None, 0
     pending = []  # NAV records seen before the first RAWX gave us the week number
@@ -73,6 +74,8 @@ def load_ubx(path, progress=None):
         return week * WEEK_MS + itow
 
     for key, p in ubx.iter_frames(data):
+        name = ubx.NAMES.get(key, "%02X-%02X" % key)
+        ds.msg_counts[name] = ds.msg_counts.get(name, 0) + 1
         if key == ubx.RXM_RAWX:
             h, m = ubx.decode_rawx(p)
             if week is None:
@@ -97,14 +100,21 @@ def load_ubx(path, progress=None):
                 pending.append(("sat", itow, None))
             else:
                 sat_ms.append(ms_of(itow))
+        elif key == ubx.NAV_DOP and week is not None:
+            d = ubx.decode_dop(p)
+            dop.append((ms_of(d["itow"]), d["gdop"], d["pdop"], d["hdop"], d["vdop"], d["tdop"]))
+        elif key == ubx.NAV_CLOCK and week is not None:
+            d = ubx.decode_clock(p)
+            clock.append((ms_of(d["itow"]), d["bias"], d["drift"], d["tacc"], d["facc"]))
         elif key == ubx.MON_RF:
             for b in ubx.decode_rf(p):
-                rf.append((last_ms, b["block"], b["jam"], b["agc"], b["noise"]))
+                rf.append((last_ms, b["block"], b["jam"], b["agc"], b["noise"], b["ant_status"]))
         elif key == ubx.MON_SPAN:
             for i, b in enumerate(ubx.decode_span(p)):
                 span_sum[i] = span_sum.get(i, 0) + b["spectrum"]
                 span_n[i] = span_n.get(i, 0) + 1
                 span_info[i] = (b["center"], b["span"])
+                span_t.append((last_ms, i, b["spectrum"]))
         elif key == ubx.MON_COMMS:
             c = ubx.decode_comms(p)
             over.append(c["overruns"])
@@ -130,14 +140,21 @@ def load_ubx(path, progress=None):
 
     f = lambda name: np.array([d[name] for _, d in pvt], float)
     ds.pvt = dict(tk=snap([m for m, _ in pvt]), lat=f("lat"), lon=f("lon"), h=f("height"), fix=f("fix"), flags=f("flags"),
-                  numsv=f("numsv"), hacc=f("hacc"), vacc=f("vacc"), vn=f("veln"), ve=f("vele"), pdop=f("pdop"))
+                  numsv=f("numsv"), hacc=f("hacc"), vacc=f("vacc"), vn=f("veln"), ve=f("vele"), vd=f("veld"), pdop=f("pdop"))
     n = min(len(sat), len(sat_ms))
     sc = np.array([len(r) for r in sat[:n]])
     alls = np.concatenate(sat[:n]) if n else np.zeros(0, ubx.SAT_REC)
     ds.sat = dict(tk=np.repeat(np.array(sat_ms[:n], np.int64), sc), gnss=alls["gnss"].copy(), sv=alls["sv"].copy(),
-                  az=alls["az"].astype(float), el=alls["el"].astype(float))
-    r = np.array(rf, float).reshape(-1, 5)
-    ds.rf = dict(tk=r[:, 0].astype(np.int64), block=r[:, 1], jam=r[:, 2], agc=r[:, 3], noise=r[:, 4])
+                  az=alls["az"].astype(float), el=alls["el"].astype(float), cno=alls["cno"].astype(float),
+                  used=(alls["flags"] & 8) > 0)   # NAV-SAT flags bit 3: svUsed
+    r = np.array(rf, float).reshape(-1, 6)
+    ds.rf = dict(tk=r[:, 0].astype(np.int64), block=r[:, 1], jam=r[:, 2], agc=r[:, 3], noise=r[:, 4], ant=r[:, 5])
+    r = np.array(dop, float).reshape(-1, 6)
+    ds.dop = dict(tk=r[:, 0].astype(np.int64), gdop=r[:, 1], pdop=r[:, 2], hdop=r[:, 3], vdop=r[:, 4], tdop=r[:, 5])
+    r = np.array(clock, float).reshape(-1, 5)
+    ds.clock = dict(tk=r[:, 0].astype(np.int64), bias=r[:, 1], drift=r[:, 2], tacc=r[:, 3], facc=r[:, 4])
+    ds.span_t = dict(tk=np.array([t for t, _, _ in span_t], np.int64), block=np.array([b for _, b, _ in span_t], int),
+                     spectrum=np.array([x for _, _, x in span_t]).reshape(-1, 256))
     ds.span = {i: dict(spectrum=span_sum[i] / span_n[i], center=span_info[i][0], span=span_info[i][1]) for i in span_sum}
     ds.overruns = int(max(over) - min(over)) if over else None
     ds.tx_errors = txerr
@@ -281,10 +298,11 @@ def metrics(ds, turbine=None, ref_llh=None, affected=None):
     m["sats_rotor"] = int(len(np.unique(keys[sky & rotor])))
     m["sats_tower"] = int(len(np.unique(keys[sky & tower])))
 
-    m["nused"], m["pdop"] = _mean(pvt["numsv"]), _mean(pvt["pdop"])
+    good = valid_fix(pvt["fix"], pvt["flags"])
+    # no-fix epochs report PDOP 99.99 and hAcc ~4000 km; average them only over valid fixes
+    m["nused"], m["pdop"] = _mean(pvt["numsv"]), _mean(pvt["pdop"][good])
     m["fix"] = float(100 * np.mean((pvt["fix"] == 3) & ((pvt["flags"].astype(int) & 1) == 1))) if len(pvt["tk"]) else float("nan")
     m["ref_is_mean"] = ref_llh is None
-    good = valid_fix(pvt["fix"], pvt["flags"])
     ref = ref_llh if ref_llh is not None else (np.mean(pvt["lat"][good]), np.mean(pvt["lon"][good]), np.mean(pvt["h"][good]))
     e, n, u = llh_to_enu(pvt["lat"], pvt["lon"], pvt["h"], ref)
     h = np.hypot(e, n)[good]
@@ -292,7 +310,7 @@ def metrics(ds, turbine=None, ref_llh=None, affected=None):
     m["h_mean"], m["h_rms"], m["h_95"] = _mean(h), _rms(h), float(np.percentile(h, 95)) if len(h) else float("nan")
     m["v_mean"], m["v_rms"], m["v_95"] = _mean(v), _rms(v), float(np.percentile(v, 95)) if len(v) else float("nan")
     m["vel_rms"] = _rms(np.hypot(pvt["vn"], pvt["ve"])[good])
-    m["hacc"], m["vacc"] = _mean(pvt["hacc"]), _mean(pvt["vacc"])
+    m["hacc"], m["vacc"] = _mean(pvt["hacc"][good]), _mean(pvt["vacc"][good])
     m["jam_mean"] = _mean(ds.rf["jam"])
     m["jam_max"] = float(np.max(ds.rf["jam"])) if len(ds.rf["jam"]) else float("nan")
     arrays = dict(slip=slip, rotor=rotor, tower=tower, sky=sky, mp=mp, enu=(e, n, u), good=good)

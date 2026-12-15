@@ -61,7 +61,8 @@ def key_size(key):
 
 
 def plan_items(rate_hz=5, span=True):
-    """Signal, rate and message settings from the test plan. Message rates are per navigation epoch."""
+    """Signal, rate and message settings from the test plan.
+    NAV/RXM message rates count navigation epochs; MON message rates count seconds (seen on a real F9P)."""
     per_second = rate_hz
     items = [
         ("CFG_RATE_MEAS", int(round(1000 / rate_hz))),
@@ -83,16 +84,16 @@ def plan_items(rate_hz=5, span=True):
             (f"CFG_MSGOUT_UBX_NAV_SAT_{port}", per_second),
             (f"CFG_MSGOUT_UBX_NAV_DOP_{port}", per_second),
             (f"CFG_MSGOUT_UBX_NAV_CLOCK_{port}", per_second),
-            (f"CFG_MSGOUT_UBX_MON_RF_{port}", per_second),
-            (f"CFG_MSGOUT_UBX_MON_COMMS_{port}", per_second),
+            (f"CFG_MSGOUT_UBX_MON_RF_{port}", 1),
+            (f"CFG_MSGOUT_UBX_MON_COMMS_{port}", 1),
         ]
-        if span:
-            items.append((f"CFG_MSGOUT_UBX_MON_SPAN_{port}", min(255, 10 * per_second)))
+    if span:
+        items += span_items()
     return items
 
 
-def span_items(rate_hz=5):
-    return [(f"CFG_MSGOUT_UBX_MON_SPAN_{port}", min(255, 10 * rate_hz)) for port in ("USB", "UART1")]
+def span_items():
+    return [(f"CFG_MSGOUT_UBX_MON_SPAN_{port}", 10) for port in ("USB", "UART1")]
 
 
 def valset(items, layers=LAYER_RAM):

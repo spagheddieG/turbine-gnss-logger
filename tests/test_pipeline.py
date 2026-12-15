@@ -1,5 +1,7 @@
 """End-to-end checks against the simulated receiver. Run: python -m unittest discover tests"""
+import contextlib
 import glob
+import io
 import json
 import os
 import re
@@ -41,6 +43,14 @@ class Framing(unittest.TestCase):
         self.assertEqual(dict(items)["CFG_RATE_MEAS"], 200)
         self.assertEqual(dict(items)["CFG_MSGOUT_UBX_NAV_SAT_USB"], 5)
 
+    def test_mon_rates_count_seconds(self):
+        # the F9P paces MON messages in seconds, not epochs: at 5 Hz a rate of 5 gave one MON-RF every 5 s
+        for hz in (1, 5, 10):
+            items = dict(f9p_config.plan_items(hz))
+            self.assertEqual(items["CFG_MSGOUT_UBX_MON_RF_USB"], 1)
+            self.assertEqual(items["CFG_MSGOUT_UBX_MON_COMMS_USB"], 1)
+            self.assertEqual(items["CFG_MSGOUT_UBX_MON_SPAN_USB"], 10)
+
 
 class Slips(unittest.TestCase):
     def test_lock_reset_counts_once(self):
@@ -78,6 +88,19 @@ class BadFixes(unittest.TestCase):
         ds.pvt["flags"][:20] = 0       # but not gnssFixOK
         after = analysis.metrics(ds)[0]
         self.assertAlmostEqual(after["h_rms"], before["h_rms"], delta=0.2)
+
+    def test_no_fix_epochs_do_not_inflate_accuracy_or_pdop(self):
+        with tempfile.TemporaryDirectory() as d:
+            ds = analysis.load_ubx(simulator.write_demo(d, minutes=2, baseline_minutes=1)["footprint"])
+        before = analysis.metrics(ds)[0]
+        ds.pvt["fix"][:20] = 0          # what a real F9P reports before its first fix
+        ds.pvt["flags"][:20] = 0
+        ds.pvt["hacc"][:20] = 4294967.295
+        ds.pvt["vacc"][:20] = 4294967.295
+        ds.pvt["pdop"][:20] = 99.99
+        after = analysis.metrics(ds)[0]
+        for k in ("hacc", "vacc", "pdop"):
+            self.assertAlmostEqual(after[k], before[k], delta=0.1 * before[k] + 0.01, msg=k)
 
 
 class Geometry(unittest.TestCase):
@@ -177,7 +200,10 @@ class Report(unittest.TestCase):
             self.assertAlmostEqual(r["mp_L1"], 0.46, delta=0.08)   # simulator's multipath level, recovered from MP1
             self.assertAlmostEqual(m["blade"]["peak_hz"], 0.65, delta=0.06)
             self.assertGreater(m["blade"]["ratio"], 8)
-            self.assertEqual(len(glob.glob(os.path.join(d, "report", "figures", "*.png"))), 7)
+            figs = os.path.join(d, "report", "figures")
+            self.assertEqual(len(glob.glob(os.path.join(figs, "fig*.png"))), 7)
+            for role in ("footprint", "reference"):   # per-receiver data appendix
+                self.assertEqual(len(glob.glob(os.path.join(figs, f"{role}_*.png"))), 10, role)
             # the reference file was written with three epochs missing
             rf = analysis.load_ubx(p["reference"])
             t0, t1 = analysis.common_window(analysis.load_ubx(p["footprint"]), rf)
@@ -199,6 +225,28 @@ class QuietData(unittest.TestCase):
         self.assertNotIn("(Figure 3)", html)
         self.assertNotIn("attributed to the turbine on three grounds", html)
         self.assertIn("no effect is attributed to the turbine", html)
+
+
+class SingleReceiver(unittest.TestCase):
+    def test_one_file_gives_a_single_receiver_report(self):
+        from turbine_gnss import report_gui
+        with tempfile.TemporaryDirectory() as d:
+            p = simulator.write_demo(d, minutes=4, baseline_minutes=1)   # the reference drops epochs 1000 to 1002
+            out_dir = os.path.join(d, "report")
+            with contextlib.redirect_stdout(io.StringIO()):
+                report_gui.main(["--reference", p["reference"], "--out", out_dir, "--formats", "html"])
+            html = open(glob.glob(os.path.join(out_dir, "gnss_single_report_*.html"))[0], encoding="utf-8").read()
+            m = json.load(open(os.path.join(out_dir, "metrics.json")))
+            self.assertEqual(len(glob.glob(os.path.join(out_dir, "figures", "rx_*.png"))), 10)
+        text = re.sub(r"data:[^\"']*", "", html)
+        self.assertIn("One receiver only", text)
+        self.assertNotIn("Footprint", text)             # nothing presented as a comparison
+        self.assertNotIn("attributed", text)
+        self.assertNotRegex(text, r"\bnan\b")
+        self.assertNotIn("<td>LOW</td>", text)           # the simulator logs every message at its configured rate
+        self.assertGreater(m["messages"]["RXM-RAWX"], 800)
+        self.assertEqual(m["integrity"]["gaps"], 1)
+        self.assertEqual(m["integrity"]["expected"] - m["integrity"]["logged"], 3)
 
 
 class NoTurbineMeasurements(unittest.TestCase):

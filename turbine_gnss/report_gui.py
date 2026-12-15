@@ -9,8 +9,8 @@ import sys
 import threading
 
 FIELDS = [
-    ("footprint", "Footprint receiver, main session (.ubx)", True),
-    ("reference", "Reference receiver, main session (.ubx)", True),
+    ("footprint", "Footprint receiver, main session (.ubx)", False),
+    ("reference", "Reference receiver, main session (.ubx)", False),
     ("base_fp", "Footprint receiver, baseline session (.ubx, optional)", False),
     ("base_rf", "Reference receiver, baseline session (.ubx, optional)", False),
     ("site", "Site file (.json, optional)", False),
@@ -44,6 +44,8 @@ def generate(paths, out_dir, formats, progress=print):
     if paths.get("site"):
         with open(paths["site"]) as f:
             site = json.load(f)
+    if bool(paths.get("footprint")) != bool(paths.get("reference")):
+        return report.run_single(paths.get("footprint") or paths["reference"], site, out_dir, formats, progress)
     return report.run(paths["footprint"], paths["reference"], site, out_dir, paths.get("base_fp") or None, paths.get("base_rf") or None, formats, progress)
 
 
@@ -79,7 +81,7 @@ def gui():
         p = filedialog.askopenfilename(filetypes=types)
         if p:
             var[key].set(p)
-            if not out_var.get() and key == "footprint":
+            if not out_var.get() and key in ("footprint", "reference"):
                 out_var.set(default_out(p))
 
     def pick_folder():
@@ -89,7 +91,8 @@ def gui():
         found = find_in_folder(d)
         for k, p in found.items():
             var[k].set(p)
-        out_var.set(default_out(found["footprint"]) if found.get("footprint") else os.path.join(d, "report"))
+        main_file = found.get("footprint") or found.get("reference")
+        out_var.set(default_out(main_file) if main_file else os.path.join(d, "report"))
         say(f"Found {len(found)} of {len(FIELDS)} inputs in {d}" + ("" if found else ". Files must use the logger's names, e.g. 20261210_150000_main_footprint_ID.ubx"))
 
     def say(text):
@@ -122,9 +125,12 @@ def gui():
 
     def start():
         paths = {k: v.get().strip() for k, v in var.items()}
-        missing = [label for k, label, req in FIELDS if req and not os.path.isfile(paths[k])]
-        if missing:
-            messagebox.showwarning("Generate report", "Choose these files first:\n\n" + "\n".join(missing))
+        bad = [label for k, label, _ in FIELDS if paths[k] and not os.path.isfile(paths[k])]
+        if bad:
+            messagebox.showwarning("Generate report", "These files do not exist:\n\n" + "\n".join(bad))
+            return
+        if not (paths["footprint"] or paths["reference"]):
+            messagebox.showwarning("Generate report", "Choose at least one main-session file. One file gives a single-receiver report.")
             return
         if bool(paths["base_fp"]) != bool(paths["base_rf"]):
             messagebox.showwarning("Generate report", "The baseline needs both files, or neither.")
@@ -133,7 +139,7 @@ def gui():
         if not formats:
             messagebox.showwarning("Generate report", "Tick at least one format.")
             return
-        out = out_var.get().strip() or default_out(paths["footprint"])
+        out = out_var.get().strip() or default_out(paths["footprint"] or paths["reference"])
         out_var.set(out)
         run_btn.configure(state="disabled")
 
@@ -170,7 +176,8 @@ def gui():
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Combine footprint and reference F9P logs into the turbine test report.")
+    ap = argparse.ArgumentParser(description="Combine footprint and reference F9P logs into the turbine test report. "
+                                             "Give only one main-session file for a single-receiver data report.")
     ap.add_argument("--folder", help="data folder; picks the newest files that use the logger's naming")
     ap.add_argument("--footprint")
     ap.add_argument("--reference")
@@ -180,13 +187,14 @@ def main(argv=None):
     ap.add_argument("--out")
     ap.add_argument("--formats", default="docx,pdf,html")
     a = ap.parse_args(argv)
-    if not (a.folder or a.footprint):
+    if not (a.folder or a.footprint or a.reference):
         return gui()
     paths = find_in_folder(a.folder) if a.folder else {}
     paths.update({k: v for k, v in dict(footprint=a.footprint, reference=a.reference, base_fp=a.base_fp, base_rf=a.base_rf, site=a.site).items() if v})
-    if not paths.get("footprint") or not paths.get("reference"):
-        ap.error("need a footprint file and a reference file (use --folder, or --footprint and --reference)")
-    out = a.out or default_out(paths["footprint"])
+    main_file = paths.get("footprint") or paths.get("reference")
+    if not main_file:
+        ap.error("need at least one main-session file (use --folder, --footprint or --reference)")
+    out = a.out or default_out(main_file)
     for f, p in generate(paths, out, a.formats.split(",")).items():
         print(f"{f}: {p}")
 
