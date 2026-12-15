@@ -2,25 +2,34 @@
 
 Headless example (Raspberry Pi at the reference site):
     python f9p_logger.py --headless --role reference --session main --duration 120
+Field unit (started at boot by deploy/turbine-logger.service):
+    python f9p_logger.py --field
 """
 import argparse
+import datetime as dt
 import os
 import signal
+import socket
 import sys
 import time
 
 DEFAULT_ROOT = os.path.join(os.path.expanduser("~"), "turbine_test_data")
+FIELD_ROOT = os.path.join(os.path.expanduser("~"), "field_data")
 
 
 def parse(argv=None):
     ap = argparse.ArgumentParser(description="F9P turbine test logger. With no options it opens the GUI.")
     ap.add_argument("--headless", action="store_true", help="run without a window (automatic when there is no display)")
+    ap.add_argument("--field", action="store_true", help="field unit: wait for the receiver, record until power-off, "
+                    "name the file from GPS time and this machine's name (role taken from the name)")
+    ap.add_argument("--name", help="field unit name (default: this machine's hostname)")
+    ap.add_argument("--no-set-clock", action="store_true", help="field unit: do not set the system clock from GPS time")
     ap.add_argument("--role", choices=["footprint", "reference"], help="which receiver this is (required headless)")
     ap.add_argument("--session", choices=["baseline", "main"], default="main")
     ap.add_argument("--port", default="auto", help="serial port, or 'auto' (default), or 'demo' for the simulated receiver")
     ap.add_argument("--baud", type=int, help="serial speed; default tries the common ones")
     ap.add_argument("--rate", type=int, default=5, choices=[1, 2, 5, 10], help="measurement rate in Hz (default 5)")
-    ap.add_argument("--out", default=DEFAULT_ROOT, help=f"data folder (default {DEFAULT_ROOT}); files go to <out>/<date>/<session>/")
+    ap.add_argument("--out", help=f"data folder (default {DEFAULT_ROOT}, or {FIELD_ROOT} with --field); files go to <out>/<date>/<session>/")
     ap.add_argument("--duration", type=float, help="stop after this many minutes; default runs until Ctrl+C")
     ap.add_argument("--no-configure", action="store_true", help="log whatever the receiver already sends")
     ap.add_argument("--no-flash", action="store_true", help="configure RAM only; do not save settings to receiver flash")
@@ -152,8 +161,176 @@ def run(a):
     return code
 
 
+class Led:
+    """The Pi's green activity LED as a status light: slow blink waiting, solid recording with a fix,
+    fast blink error. Uses the kernel's timer trigger, which deploy/led-setup.sh hands to the service
+    user. Does nothing where there is no such LED (laptops, tests)."""
+    BLINK = {"wait": (1000, 1000), "ok": (1000, 0), "error": (100, 100)}   # delay_off 0 = steady on
+
+    def __init__(self, path="/sys/class/leds/ACT"):
+        self.path, self.state = path, None
+
+    def set(self, state):
+        if state == self.state:
+            return
+        self.state = state
+        on, off = self.BLINK[state]
+        for name, val in (("delay_on", on), ("delay_off", off)):
+            try:
+                with open(os.path.join(self.path, name), "w") as f:
+                    f.write(str(val))
+            except OSError:
+                pass
+
+
+def gps_utc(pvt):
+    """UTC time of a NAV-PVT message, or None until the receiver has fully resolved date and time."""
+    if not pvt or pvt["valid"] & 7 != 7:   # validDate, validTime, fullyResolved
+        return None
+    try:
+        t = dt.datetime(pvt["year"], pvt["month"], pvt["day"], pvt["hour"], pvt["min"], min(pvt["sec"], 59), tzinfo=dt.timezone.utc)
+    except ValueError:
+        return None
+    return t + dt.timedelta(microseconds=pvt["nano"] / 1000)
+
+
+def next_collect(root):
+    """Collect number for this run, kept in <root>/.collect_count so names never repeat across boots."""
+    path = os.path.join(root, ".collect_count")
+    try:
+        with open(path) as f:
+            n = int(f.read().strip()) + 1
+    except (OSError, ValueError):
+        n = 1
+    with open(path + ".tmp", "w") as f:
+        f.write(f"{n}\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(path + ".tmp", path)
+    return n
+
+
+def field(a):
+    """Field unit: one collect per power-on. Returns a process exit code (systemd restarts on non-zero)."""
+    from .link import DEMO_PORTS, ReceiverLink, auto_port
+    led = Led()
+    led.set("wait")
+    host = a.name or socket.gethostname()
+    role = a.role or next((r for r in ("footprint", "reference") if r in host), None)
+    if not role:
+        say(f"error: the name {host!r} contains neither 'footprint' nor 'reference'; rename the unit or pass --role")
+        led.set("error")
+        return 2
+    root = a.out or FIELD_ROOT
+    os.makedirs(root, exist_ok=True)
+    for name in os.listdir(root):   # half-written sidecar updates from a power cut; the .json beside each is intact
+        if name.endswith(".tmp"):
+            os.remove(os.path.join(root, name))
+    stop = {"flag": False}
+
+    def on_signal(signum, _frame):
+        stop["flag"] = True
+    for sig in ("SIGINT", "SIGTERM", "SIGHUP"):
+        if hasattr(signal, sig):
+            signal.signal(getattr(signal, sig), on_signal)
+
+    say(f"Field unit {host}, role {role}, data in {root}")
+    port, told = None, None
+    while not stop["flag"]:
+        if a.port == "demo":
+            port = next(name for name, fp in DEMO_PORTS.items() if fp == (role == "footprint"))
+        elif a.port != "auto":
+            port = a.port if os.path.exists(a.port) else None
+            msg = f"Waiting for {a.port}"
+        else:
+            port, msg = auto_port()
+        if port:
+            break
+        if msg != told:
+            say(msg + " (checking every 2 s)")
+            told = msg
+        time.sleep(2)
+    if not port:
+        return 0
+    link = ReceiverLink()
+    try:
+        ok, msg = link.open(port, a.baud)
+    except Exception as e:
+        ok, msg = False, f"Cannot open {port}: {e}"
+    say(msg)
+    if not ok:
+        link.close()
+        led.set("error")
+        return 2
+    code = 0
+    try:
+        if not a.no_configure:
+            ok, lines = link.configure(a.rate, persist=False)   # RAM only: no flash wear from a write every boot
+            for line in lines:
+                say(line)
+            if not ok:
+                led.set("error")
+                return 3
+        n = next_collect(root)
+        uid = link.live.uid or "unknownID"
+        path = link.start_log(root, "field", role, dict(unit=host, collect=n, start_utc_source="unit clock, not yet checked against GPS"),
+                              organize=False, name=f"{host}_c{n:04d}")
+        say(f"Collect {n}: logging to {path}; renamed from GPS time once the receiver has it")
+        t_start = time.monotonic()
+        end = t_start + a.duration * 60 if a.duration else None
+        named, next_meta, next_status = False, t_start + 60, t_start + min(a.status_every, 5)
+        while not stop["flag"]:
+            time.sleep(0.2)
+            now = time.monotonic()
+            if link.error or not link.running:
+                say(f"ERROR: {link.error or 'receiver link stopped'}")
+                code = 4
+                break
+            if time.time() - link.live.last_rx > 10 and now - t_start > 10:
+                say("ERROR: no data from the receiver for 10 seconds")
+                code = 4
+                break
+            with link.lock:
+                pvt = link.live.pvt
+            utc = gps_utc(pvt)
+            if utc and not named:
+                start = utc - dt.timedelta(seconds=now - t_start)
+                link.meta.update(start_utc=start.isoformat(), start_utc_source="GPS time minus time since the log opened")
+                path = link.rename_log(f"{start:%Y%m%d_%H%M%S}_{host}_c{n:04d}_{uid}")
+                link.save_meta()
+                named = True
+                say(f"GPS time acquired; collect {n} is now {path}")
+                if not (a.no_set_clock or link.is_demo) and abs(time.time() - utc.timestamp()) > 2:
+                    try:
+                        time.clock_settime(time.CLOCK_REALTIME, utc.timestamp())
+                        say(f"System clock set from GPS to {utc:%Y-%m-%d %H:%M:%S} UTC")
+                    except (OSError, AttributeError) as e:
+                        say(f"Could not set the system clock ({e}); file names still use GPS time")
+            led.set("ok" if pvt and pvt["fix"] in (2, 3, 4) and pvt["flags"] & 1 else "wait")
+            if now >= next_meta:
+                link.save_meta()
+                next_meta = now + 60
+            if end and now >= end:
+                say("Duration reached.")
+                break
+            if now >= next_status:
+                say(status_line(link))
+                next_status = now + a.status_every
+    finally:
+        path = link.stop_log()
+        if path:
+            say(f"File closed: {path} ({os.path.getsize(path) / 1e6:.1f} MB)")
+        link.close()
+    if code:
+        led.set("error")   # the kernel keeps blinking after we exit, until systemd restarts us
+    return code
+
+
 def main(argv=None):
     ap, a = parse(argv)
+    if a.field:
+        return field(a)
+    a.out = a.out or DEFAULT_ROOT
     if not a.headless and has_display():
         try:
             from .logger_gui import main as gui_main

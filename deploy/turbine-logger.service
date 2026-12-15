@@ -1,0 +1,19 @@
+# Field logger: records from power-on to power-off. Installed by deploy/install.sh,
+# which fills in @USER@ and @DIR@.
+[Unit]
+Description=Turbine GNSS field logger
+After=local-fs.target
+
+[Service]
+User=@USER@
+WorkingDirectory=@DIR@
+ExecStartPre=+@DIR@/deploy/led-setup.sh @USER@
+ExecStart=/usr/bin/python3 -u f9p_logger.py --field
+# a crash or an unplugged receiver ends the collect; the next start waits for the receiver and begins a new one
+Restart=always
+RestartSec=5
+# lets the logger set the system clock from GPS time (the Pi has no RTC battery and no network in the field)
+AmbientCapabilities=CAP_SYS_TIME
+
+[Install]
+WantedBy=multi-user.target

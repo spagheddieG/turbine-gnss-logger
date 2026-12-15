@@ -38,15 +38,26 @@ def default_out(footprint_path):
     return os.path.join(d, "report")
 
 
-def generate(paths, out_dir, formats, progress=print):
+def generate(paths, out_dir, formats, progress=print, window=None, base_window=None):
     from . import report
     site = {}
     if paths.get("site"):
         with open(paths["site"]) as f:
             site = json.load(f)
     if bool(paths.get("footprint")) != bool(paths.get("reference")):
-        return report.run_single(paths.get("footprint") or paths["reference"], site, out_dir, formats, progress)
-    return report.run(paths["footprint"], paths["reference"], site, out_dir, paths.get("base_fp") or None, paths.get("base_rf") or None, formats, progress)
+        return report.run_single(paths.get("footprint") or paths["reference"], site, out_dir, formats, progress, window)
+    return report.run(paths["footprint"], paths["reference"], site, out_dir, paths.get("base_fp") or None, paths.get("base_rf") or None, formats, progress,
+                      window, base_window)
+
+
+def utc_time(text):
+    """ISO date and time, read as UTC unless it names a zone: 2026-12-16T14:05:00 or '2026-12-16 14:05'."""
+    import datetime as dt
+    try:
+        t = dt.datetime.fromisoformat(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a date and time: {text!r} (use e.g. 2026-12-16T14:05:00)")
+    return t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
 
 
 def open_folder(path):
@@ -186,6 +197,10 @@ def main(argv=None):
     ap.add_argument("--site")
     ap.add_argument("--out")
     ap.add_argument("--formats", default="docx,pdf,html")
+    ap.add_argument("--window", nargs=2, type=utc_time, metavar=("START", "END"),
+                    help="UTC times of the main session inside longer recordings, e.g. 2026-12-16T14:05:00 2026-12-16T15:05:00")
+    ap.add_argument("--baseline-window", nargs=2, type=utc_time, metavar=("START", "END"), dest="base_window",
+                    help="UTC times of the co-located baseline; the baseline files may be the same files as the main session")
     a = ap.parse_args(argv)
     if not (a.folder or a.footprint or a.reference):
         return gui()
@@ -195,7 +210,11 @@ def main(argv=None):
     if not main_file:
         ap.error("need at least one main-session file (use --folder, --footprint or --reference)")
     out = a.out or default_out(main_file)
-    for f, p in generate(paths, out, a.formats.split(",")).items():
+    try:
+        written = generate(paths, out, a.formats.split(","), window=a.window, base_window=a.base_window)
+    except ValueError as e:   # bad or non-overlapping inputs: say what, without a traceback
+        ap.exit(2, f"error: {e}\n")
+    for f, p in written.items():
         print(f"{f}: {p}")
 
 

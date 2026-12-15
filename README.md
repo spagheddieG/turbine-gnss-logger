@@ -129,6 +129,48 @@ cd turbine-gnss-logger
 python3 f9p_logger.py --headless --role reference --port demo --duration 1    # dry run, simulated receiver
 ```
 
+### Field units: record from power-on to power-off
+
+For deployments with no screen and no network, a Pi becomes a field unit that records whenever it has power. Connect the receiver and antenna, plug in power, and walk away. Each power-on starts a new collect, which ends when the power goes.
+
+Set up each Pi once, with a name that says its role:
+
+```
+sudo deploy/install.sh turbine-footprint     # on the other Pi: turbine-reference
+```
+
+This sets the hostname (and stops cloud-init from resetting it at boot), then installs and starts the `turbine-logger` service. The service runs `python3 f9p_logger.py --field`:
+
+- Waits for the receiver to appear on USB, then applies the configuration (RAM only, so there is no flash write every boot) and verifies it.
+- Takes the role from the unit name; a name with neither "footprint" nor "reference" is refused.
+- Starts the collect at once as `~/field_data/<unit>_c<NNNN>.ubx`, where the collect number never repeats.
+- Once the receiver has fully resolved GPS time, renames the files to `<YYYYMMDD_HHMMSS>_<unit>_c<NNNN>_<receiver id>`, using the GPS time the collect started, and sets the Pi's clock from GPS. The Pi has no RTC battery and no network in the field. A collect that never gets GPS time keeps its first name, and nothing is lost.
+- Data reaches the SD card at least every 5 seconds, and the `.json` sidecar is rewritten safely every minute, so pulling the plug loses at most the last few seconds.
+- If the receiver is unplugged or the logger fails, systemd restarts it within 5 seconds as a new collect.
+
+The F9P sends empty raw measurements (RXM-RAWX) for the first one to three minutes of every collect, until it has a fix. Let each unit run a few minutes before anything you need recorded starts.
+
+The green activity LED shows the state:
+
+| LED | Meaning |
+| --- | --- |
+| Slow blink (1 s) | Waiting for the receiver or a valid fix |
+| Steady on | Recording with a valid fix |
+| Fast blink | Error: wrong unit name, receiver not answering, or configuration rejected. The service retries every 5 s |
+
+Back at the lab, connect Ethernet and copy `~/field_data` off with `rsync` or `scp`, or read the SD card. The units record continuously, so note in the field log the UTC times of the baseline (both units side by side) and of the main session. Cut each one out with the report's `--window` and `--baseline-window` options; the same files can serve as both:
+
+```
+python make_report.py --footprint FP.ubx --reference RF.ubx \
+    --baseline-footprint FP.ubx --baseline-reference RF.ubx \
+    --baseline-window 2026-12-16T13:00:00 2026-12-16T13:30:00 \
+    --window 2026-12-16T14:05:00 2026-12-16T15:05:00 --site site.json --out report
+```
+
+You can also power-cycle both units between the baseline and the move, so each session is its own collect.
+
+To use a unit by hand over SSH, stop the service first, because it holds the receiver's port: `sudo systemctl stop turbine-logger`. Start it again with `sudo systemctl start turbine-logger`. To see its output: `journalctl -u turbine-logger -f`.
+
 ### Where the files go
 
 Both modes sort files into the data folder by local date and session:

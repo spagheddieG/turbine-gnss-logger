@@ -68,8 +68,10 @@ def _hm(t):
     return t.strftime("%H:%M:%S")
 
 
-def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=None, formats=("html", "docx", "pdf"), progress=print):
-    """Analyse the files and write the report. Returns {format: path}."""
+def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=None, formats=("html", "docx", "pdf"), progress=print,
+        window=None, base_window=None):
+    """Analyse the files and write the report. Returns {format: path}. `window` and `base_window` are optional
+    (start, end) UTC datetimes that cut the main and baseline sessions out of longer recordings."""
     site = site or {}
     os.makedirs(out_dir, exist_ok=True)
     progress(f"Reading {os.path.basename(fp_path)}")
@@ -98,7 +100,7 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
     simulated = bool(fp.meta.get("simulated") or rf.meta.get("simulated"))
     stamp = "SIMULATED DATA" if simulated else ""
 
-    t0, t1 = analysis.common_window(fp, rf)
+    t0, t1 = fp.clamp(*analysis.common_window(fp, rf), window, "main session")
     fpt, rft = fp.trim(t0, t1), rf.trim(t0, t1)
     progress("Computing metrics")
     ref_f = tuple(sf["reference_llh"]) if sf.get("reference_llh") else None
@@ -115,7 +117,7 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
     if base_fp and base_rf:
         progress("Reading baseline files")
         ba, bb = analysis.load_ubx(base_fp), analysis.load_ubx(base_rf)
-        b0, b1 = analysis.common_window(ba, bb)
+        b0, b1 = ba.clamp(*analysis.common_window(ba, bb), base_window, "baseline")
         ma, _ = analysis.metrics(ba.trim(b0, b1), None, None)
         mb, _ = analysis.metrics(bb.trim(b0, b1), None, None)
         bsearch = analysis.blade_search(ba.trim(b0, b1), bb.trim(b0, b1))
@@ -358,13 +360,14 @@ MSG_RATE = {"RXM-RAWX": "rate", "NAV-PVT": "rate", "NAV-SAT": 1, "NAV-SIG": 1, "
             "MON-RF": 1, "MON-COMMS": 1, "MON-SPAN": 0.1, "RXM-SFRBX": None, "MON-VER": None}
 
 
-def run_single(path, site=None, out_dir="report", formats=("html", "docx", "pdf"), progress=print):
-    """One receiver, no comparison: what was logged and how good it was. Returns {format: path}."""
+def run_single(path, site=None, out_dir="report", formats=("html", "docx", "pdf"), progress=print, window=None):
+    """One receiver, no comparison: what was logged and how good it was. Returns {format: path}.
+    `window` is an optional (start, end) UTC datetime pair to report on part of the recording."""
     site = site or {}
     os.makedirs(out_dir, exist_ok=True)
     progress(f"Reading {os.path.basename(path)}")
     full = analysis.load_ubx(path)
-    t0, t1 = int(full.raw["tk"].min()), int(full.raw["tk"].max())
+    t0, t1 = full.clamp(int(full.raw["tk"].min()), int(full.raw["tk"].max()), window)
     ds = full.trim(t0, t1)   # records stamped before the receiver knew the time fall outside this window
     progress("Computing metrics")
     st = dict(site.get("site", {}) or site.get("footprint", {}) or site.get("reference", {}))
@@ -412,7 +415,7 @@ def run_single(path, site=None, out_dir="report", formats=("html", "docx", "pdf"
         ("Receiver configuration", tw(ds.meta, "config")),
         ("Configuration saved to flash", {True: "yes", False: "no (RAM only)"}.get(ds.meta.get("persisted"), "not recorded")),
         ("Logger start / stop (UTC)", f"{tw(ds.meta, 'start_utc')} / {tw(ds.meta, 'stop_utc')}"),
-        ("Raw measurement window (UTC)", f"{_hm(start)} to {_hm(stop)}"),
+        ("Window reported (UTC)", f"{_hm(start)} to {_hm(stop)}" + (" (chosen with --window)" if window else ", first to last raw measurement")),
         ("Data file", f"{ds.name} ({os.path.getsize(path) / 1e6:.1f} MB)"),
         ("Weather", tw(test, "weather")),
     ]))

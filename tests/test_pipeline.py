@@ -249,6 +249,77 @@ class SingleReceiver(unittest.TestCase):
         self.assertEqual(m["integrity"]["expected"] - m["integrity"]["logged"], 3)
 
 
+class FieldUnit(unittest.TestCase):
+    def run_field(self, root, name, minutes=0.05):
+        from turbine_gnss import headless
+        with contextlib.redirect_stdout(io.StringIO()):
+            return headless.main(["--field", "--name", name, "--port", "demo", "--duration", str(minutes), "--out", root, "--status-every", "60"])
+
+    def test_each_run_is_a_new_collect_named_from_gps_time(self):
+        with tempfile.TemporaryDirectory() as d:
+            open(os.path.join(d, "old.json.tmp"), "w").close()   # left by a power cut mid-update
+            self.assertEqual(self.run_field(d, "turbine-footprint"), 0)
+            self.assertEqual(self.run_field(d, "turbine-footprint"), 0)
+            ubxs = sorted(os.path.basename(p) for p in glob.glob(os.path.join(d, "*.ubx")))
+            self.assertEqual(len(ubxs), 2)
+            for n, name in enumerate(ubxs, start=1):
+                self.assertRegex(name, rf"^\d{{8}}_\d{{6}}_turbine-footprint_c{n:04d}_[0-9A-F]+\.ubx$")
+                meta = json.load(open(os.path.join(d, name[:-4] + ".json")))
+                self.assertEqual((meta["role"], meta["collect"], meta["unit"]), ("footprint", n, "turbine-footprint"))
+                self.assertIn("GPS", meta["start_utc_source"])
+                self.assertGreater(meta["epochs"], 0)
+                self.assertTrue(meta["stop_utc"])
+            self.assertEqual(open(os.path.join(d, ".collect_count")).read().strip(), "2")
+            self.assertEqual(glob.glob(os.path.join(d, "*.tmp")), [])
+
+    def test_role_comes_from_the_unit_name(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(self.run_field(d, "turbine-reference"), 0)
+            self.assertEqual(json.load(open(glob.glob(os.path.join(d, "*.json"))[0]))["role"], "reference")
+            self.assertEqual(self.run_field(d, "turbine-pi"), 2)   # neither role in the name: refuse
+
+    def test_no_name_until_time_is_fully_resolved(self):
+        from turbine_gnss.headless import gps_utc
+        pvt = dict(valid=0x03, year=2026, month=12, day=16, hour=14, min=5, sec=7, nano=250000000)
+        self.assertIsNone(gps_utc(pvt))   # date and time valid but not fully resolved
+        pvt["valid"] = 0x07
+        self.assertEqual(gps_utc(pvt).isoformat(), "2026-12-16T14:05:07.250000+00:00")
+
+    def test_killed_mid_collect_leaves_readable_files(self):
+        # what a pulled plug does to the process (the page cache is covered by fsync every 5 s)
+        with tempfile.TemporaryDirectory() as d:
+            proc = subprocess.Popen([sys.executable, "f9p_logger.py", "--field", "--name", "turbine-footprint", "--port", "demo", "--out", d],
+                                    cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                deadline = time.time() + 20
+                while time.time() < deadline and not glob.glob(os.path.join(d, "2*_c0001_*.ubx")):
+                    time.sleep(0.2)
+                time.sleep(3)
+            finally:
+                proc.kill()
+                proc.wait()
+            ubx_path = glob.glob(os.path.join(d, "2*_c0001_*.ubx"))[0]
+            meta = json.load(open(ubx_path[:-4] + ".json"))   # whole and parseable
+            self.assertIsNone(meta["stop_utc"])
+            self.assertGreater(len(analysis.load_ubx(ubx_path).epochs), 5)
+
+
+class Windows(unittest.TestCase):
+    def test_window_cuts_a_session_out_of_a_long_recording(self):
+        import datetime as dt
+        with tempfile.TemporaryDirectory() as d:
+            p = simulator.write_demo(d, minutes=4, baseline_minutes=1)
+            ds = analysis.load_ubx(p["reference"])
+            start = ds.utc(ds.raw["tk"].min()) + dt.timedelta(seconds=30)
+            out = report.run_single(p["reference"], {}, os.path.join(d, "r"), ("html",), lambda m: None,
+                                    window=(start, start + dt.timedelta(minutes=1)))
+            m = json.load(open(out["metrics"]))
+            self.assertEqual(m["integrity"]["expected"], 301)   # 60 s at 5 Hz, both ends included
+            with self.assertRaises(ValueError):
+                report.run_single(p["reference"], {}, os.path.join(d, "r"), ("html",), lambda m: None,
+                                  window=(start + dt.timedelta(days=1), start + dt.timedelta(days=1, minutes=1)))
+
+
 class NoTurbineMeasurements(unittest.TestCase):
     def _run(self, geometry):
         d = tempfile.mkdtemp()

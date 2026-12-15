@@ -24,6 +24,19 @@ class Dataset:
     def utc(self, tk):
         return GPS_EPOCH + dt.timedelta(milliseconds=int(tk)) - dt.timedelta(seconds=self.leap)
 
+    def tk_of(self, utc):
+        """Inverse of utc(): GPS milliseconds for a UTC datetime."""
+        return int(round(((utc - GPS_EPOCH).total_seconds() + self.leap) * 1000))
+
+    def clamp(self, t0, t1, window, what="time"):
+        """Narrow [t0, t1] to a (start, end) UTC window; None leaves it unchanged."""
+        if not window:
+            return t0, t1
+        t0, t1 = max(t0, self.tk_of(window[0])), min(t1, self.tk_of(window[1]))
+        if t1 <= t0:
+            raise ValueError(f"The {what} window {window[0]:%Y-%m-%d %H:%M:%S} to {window[1]:%H:%M:%S} UTC has no data in {self.name}.")
+        return t0, t1
+
     @property
     def epochs(self):
         return np.unique(self.raw["tk"])
