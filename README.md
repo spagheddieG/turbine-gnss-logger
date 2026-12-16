@@ -103,7 +103,7 @@ Every value you measure by hand (antenna height, distance and bearing to the tow
 python f9p_logger.py --headless --role reference --session main --duration 120
 ```
 
-This finds the receiver, applies and verifies the configuration, logs, and prints a status line every 10 seconds. Stop it with Ctrl+C (or `kill`); the file is closed cleanly either way. The logger also switches to this mode by itself when there is no display. `python f9p_logger.py --help` lists every option.
+This finds the receiver, applies and verifies the configuration, logs, and prints a status line every 10 seconds. Stop it with Ctrl+C (or `kill`); the file is closed cleanly either way. A dropped SSH session also stops it and closes the file, so to keep recording through a disconnect, run it inside `tmux` or with `nohup`. The logger also switches to this mode by itself when there is no display. `python f9p_logger.py --help` lists every option.
 
 | Option | Meaning |
 | --- | --- |
@@ -128,6 +128,56 @@ git clone https://github.com/spagheddieG/turbine-gnss-logger.git
 cd turbine-gnss-logger
 python3 f9p_logger.py --headless --role reference --port demo --duration 1    # dry run, simulated receiver
 ```
+
+### Field units: record from power-on to power-off
+
+For deployments with no screen and no network, a Pi becomes a field unit that records whenever it has power. Connect the receiver and antenna, plug in power, and walk away. Each power-on starts a new collect, which ends when the power goes.
+
+Set up each Pi once, with a name that says its role:
+
+```
+sudo deploy/install.sh turbine-footprint     # on the other Pi: turbine-reference
+```
+
+This sets the hostname (and stops cloud-init from resetting it at boot), then installs and starts the `turbine-logger` service. The service runs `python3 f9p_logger.py --field`:
+
+- Waits for the receiver to appear on USB, then applies the configuration (RAM only, so there is no flash write every boot) and verifies it.
+- Takes the role from the unit name; a name with neither "footprint" nor "reference" is refused.
+- Starts the collect at once as `~/field_data/<unit>_c<NNNN>.ubx`, where the collect number never repeats.
+- Once the receiver has fully resolved GPS time, renames the files to `<YYYYMMDD_HHMMSS>_<unit>_c<NNNN>_<receiver id>`, using the GPS time the collect started, and sets the Pi's clock from GPS. The Pi has no RTC battery and no network in the field. A collect that never gets GPS time keeps its first name, and nothing is lost.
+- Data reaches the SD card at least every 5 seconds, and the `.json` sidecar is rewritten safely every minute, so pulling the plug loses at most the last few seconds.
+- If the receiver is unplugged or the logger fails, systemd restarts it within 5 seconds as a new collect.
+
+The F9P sends empty raw measurements (RXM-RAWX) for the first one to three minutes of every collect, until it has a fix. Let each unit run a few minutes before anything you need recorded starts.
+
+The green activity LED shows the state:
+
+| LED | Meaning |
+| --- | --- |
+| Slow blink (1 s) | Waiting for the receiver or a valid fix |
+| Steady on | Recording with a valid fix |
+| Fast blink | Error: wrong unit name, receiver not answering, or configuration rejected. The service retries every 5 s |
+
+Back at the lab, connect Ethernet and copy `~/field_data` off with `rsync` or `scp`, or read the SD card. The units record continuously, so note in the field log the UTC times of the baseline (both units side by side) and of the main session. Cut each one out with the report's `--window` and `--baseline-window` options; the same files can serve as both:
+
+```
+python make_report.py --footprint FP.ubx --reference RF.ubx \
+    --baseline-footprint FP.ubx --baseline-reference RF.ubx \
+    --baseline-window 2026-12-16T13:00:00 2026-12-16T13:30:00 \
+    --window 2026-12-16T14:05:00 2026-12-16T15:05:00 --site site.json --out report
+```
+
+You can also power-cycle both units between the baseline and the move, so each session is its own collect.
+
+To report on everything you have pulled in one go, point `--all` at the folder:
+
+```
+python make_report.py --all field_data
+```
+
+Each footprint collect that overlaps a reference collect in time gets a comparison report, and every other collect gets a single-receiver report, all under `field_data/reports/`. Files pulled twice into different folders count once (the larger copy). Reports newer than their data are skipped, so re-running after the next pull only redoes what changed. Batch reports have no baseline and no site file; use the commands above for the final report.
+
+To use a unit by hand over SSH, stop the service first, because it holds the receiver's port: `sudo systemctl stop turbine-logger`. Start it again with `sudo systemctl start turbine-logger`. To see its output: `journalctl -u turbine-logger -f`.
 
 ### Where the files go
 
@@ -169,6 +219,19 @@ python make_report.py --footprint A.ubx --reference B.ubx --baseline-footprint C
 
 Copy the logger's `.json` and `_fieldlog.csv` files along with each `.ubx` file; the report reads them.
 
+**What the report contains.** It presents the data as evidence and leaves the judgement to the engineer:
+
+| Part | Contents |
+| --- | --- |
+| 1. Test overview | Summary table of both receivers, test record, deviations, turbine state, data integrity, co-located baseline |
+| 2. Footprint receiver | That receiver alone: metrics, signals by constellation, messages logged, and 11 figures (sky plot, C/N0 per satellite, C/N0 against elevation, cycle slips, tracking, DOP, position, multipath, clock, RF state, RF spectrum) |
+| 3. Reference receiver | The same, for the reference receiver |
+| 4. Differences | Footprint minus reference: metric table beside the baseline difference, 13 figures (C/N0 on the sky, by elevation, by satellite and over time; tracking; cycle slips; position; RF), and the measured evidence for each of the four questions |
+| 5. Engineer's assessment | Left for a person: results by turbine state, discussion, conclusions. Lists the limits of the data |
+| 6. Method and files | How each number was computed, and the input files |
+
+Difference figures compare the same satellite over the same time bin at both sites, so satellite geometry cancels. The PDF has a contents page with page numbers and bookmarks.
+
 **Site file.** Copy `site_example.json` to `site.json` in the data folder and fill it in. It holds what the receivers cannot know: personnel, weather, turbine model and geometry, deviations from the plan. `reference_llh` is `[latitude, longitude, ellipsoidal height]` for each antenna from PPP or a survey; leave it `null` to measure position error about each session's mean (scatter only, no bias).
 
 **If you cannot measure the turbine.** None of the turbine numbers are required. The tool works in three modes, chosen by what the site file contains:
@@ -179,11 +242,28 @@ Copy the logger's `.json` and `_fieldlog.csv` files along with each `.ubx` file;
 | Turbine coordinates, hub height and rotor diameter (for US turbines, look them up in the US Wind Turbine Database) | Computes distance and bearing from the antenna's own logged position, then works as above |
 | Nothing | Finds the affected signals from the data: two-minute windows whose signal strength is modulated at a blade-like rate (0.2 to 2 Hz) that the reference receiver does not see. Reports the modulation rate, the implied rpm, and the direction on the sky where it clusters |
 
-The data-driven search runs in every mode, and on the baseline pair as a control (it should flag nothing there). With no measurements, still note two things in the site file because they cost nothing: `turbine_state` (was it turning?) and `position_note` (roughly where you stood). The search needs the rotor to be turning and a 5 Hz or faster log; signals the turbine blocks without modulating are not caught by it.
+The data-driven search runs in every mode, and on the baseline pair as a control (it should flag nothing there). A window must show a real spectral line, the windows must agree on one rate, and at least half must sit in one part of the sky. The report does not have a section on the search; its counts are in `metrics.json`. With no measurements, still note two things in the site file because they cost nothing: `turbine_state` (was it turning?) and `position_note` (roughly where you stood). The search needs the rotor to be turning and a 5 Hz or faster log; signals the turbine blocks without modulating are not caught by it.
 
 **Baseline.** Give both baseline files to get the "Baseline difference" column. A main-session difference is called attributable only when it is more than twice the baseline difference. Without a baseline the report says so and attributes nothing.
 
-**Output.** `turbine_gnss_report_<date>.docx`, `.pdf` and `.html`, a `figures` folder, and `metrics.json` with every number in the report. The text is generated from the data by fixed rules. Paragraphs marked `[Engineer]` need a person: interpretation, conclusions for the customer, and deviations.
+**Output.** `turbine_gnss_report_<date>.docx`, `.pdf` and `.html`, a `figures` folder, and `metrics.json` with every number in the report. The text is generated from the data by fixed rules. Paragraphs marked `[Engineer]` need a person: interpretation, conclusions for the customer, and deviations. Appendices A and B show each receiver's own data (see below).
+
+**One receiver.** Give only one main-session file (just `--footprint` or just `--reference`, or one file in the window) to get a single-receiver data report, `gnss_single_report_<date>`. It makes no comparison and draws no conclusion about a turbine. It covers the test record, data integrity with a count of every logged message against its configured rate, the metrics table, and figures of everything the receiver logged:
+
+- C/N0 along each satellite's sky track, and where cycle slips happened
+- C/N0 of every satellite against time, per band
+- C/N0 against elevation, and its distribution per constellation
+- Satellites tracked (by constellation) and used, raw signals per epoch, and fix type
+- DOP (G, P, H, V, T) against time
+- Position scatter and components, actual error against reported hAcc/vAcc, and velocity
+- Code multipath against elevation and time
+- Receiver clock bias and drift
+- RF front end: AGC, noise and jamming indicator per RF block
+- RF spectrum over time (waterfall) and its mean with the min-to-max envelope
+
+```
+python make_report.py --reference B.ubx --site site.json --out report
+```
 
 ## Try it without hardware
 

@@ -24,6 +24,19 @@ class Dataset:
     def utc(self, tk):
         return GPS_EPOCH + dt.timedelta(milliseconds=int(tk)) - dt.timedelta(seconds=self.leap)
 
+    def tk_of(self, utc):
+        """Inverse of utc(): GPS milliseconds for a UTC datetime."""
+        return int(round(((utc - GPS_EPOCH).total_seconds() + self.leap) * 1000))
+
+    def clamp(self, t0, t1, window, what="time"):
+        """Narrow [t0, t1] to a (start, end) UTC window; None leaves it unchanged."""
+        if not window:
+            return t0, t1
+        t0, t1 = max(t0, self.tk_of(window[0])), min(t1, self.tk_of(window[1]))
+        if t1 <= t0:
+            raise ValueError(f"The {what} window {window[0]:%Y-%m-%d %H:%M:%S} to {window[1]:%H:%M:%S} UTC has no data in {self.name}.")
+        return t0, t1
+
     @property
     def epochs(self):
         return np.unique(self.raw["tk"])
@@ -31,11 +44,17 @@ class Dataset:
     def trim(self, t0, t1):
         out = Dataset()
         out.__dict__.update(self.__dict__)
-        for name in ("raw", "pvt", "sat", "rf"):
+        for name in ("raw", "pvt", "sat", "rf", "dop", "clock", "span_t"):
             d = getattr(self, name)
             keep = (d["tk"] >= t0) & (d["tk"] <= t1)
             setattr(out, name, {k: v[keep] for k, v in d.items()})
         return out
+
+
+def valid_fix(fix, flags):
+    """NAV-PVT fixes usable as a position: 2D, 3D or GNSS+DR, and marked gnssFixOK. The receiver also
+    reports a fix type for solutions it has rejected, which can be hundreds of metres off."""
+    return np.isin(fix, (2, 3, 4)) & ((np.asarray(flags).astype(int) & 1) == 1)
 
 
 def _read_sidecars(path):
@@ -57,8 +76,9 @@ def load_ubx(path, progress=None):
     ds.path, ds.name = path, os.path.basename(path)
     ds.meta, ds.fieldlog = _read_sidecars(path)
     ds.ver, ds.leap = None, 18
-    meas, meas_ms, pvt, sat, sat_ms, rf = [], [], [], [], [], []
+    meas, meas_ms, pvt, sat, sat_ms, rf, dop, clock, span_t = [], [], [], [], [], [], [], [], []
     span_sum, span_n, span_info = {}, {}, {}
+    ds.msg_counts = {}
     over, txerr = [], 0
     week, last_ms = None, 0
     pending = []  # NAV records seen before the first RAWX gave us the week number
@@ -67,6 +87,8 @@ def load_ubx(path, progress=None):
         return week * WEEK_MS + itow
 
     for key, p in ubx.iter_frames(data):
+        name = ubx.NAMES.get(key, "%02X-%02X" % key)
+        ds.msg_counts[name] = ds.msg_counts.get(name, 0) + 1
         if key == ubx.RXM_RAWX:
             h, m = ubx.decode_rawx(p)
             if week is None:
@@ -91,14 +113,21 @@ def load_ubx(path, progress=None):
                 pending.append(("sat", itow, None))
             else:
                 sat_ms.append(ms_of(itow))
+        elif key == ubx.NAV_DOP and week is not None:
+            d = ubx.decode_dop(p)
+            dop.append((ms_of(d["itow"]), d["gdop"], d["pdop"], d["hdop"], d["vdop"], d["tdop"]))
+        elif key == ubx.NAV_CLOCK and week is not None:
+            d = ubx.decode_clock(p)
+            clock.append((ms_of(d["itow"]), d["bias"], d["drift"], d["tacc"], d["facc"]))
         elif key == ubx.MON_RF:
             for b in ubx.decode_rf(p):
-                rf.append((last_ms, b["block"], b["jam"], b["agc"], b["noise"]))
+                rf.append((last_ms, b["block"], b["jam"], b["agc"], b["noise"], b["ant_status"]))
         elif key == ubx.MON_SPAN:
             for i, b in enumerate(ubx.decode_span(p)):
                 span_sum[i] = span_sum.get(i, 0) + b["spectrum"]
                 span_n[i] = span_n.get(i, 0) + 1
                 span_info[i] = (b["center"], b["span"])
+                span_t.append((last_ms, i, b["spectrum"]))
         elif key == ubx.MON_COMMS:
             c = ubx.decode_comms(p)
             over.append(c["overruns"])
@@ -124,14 +153,21 @@ def load_ubx(path, progress=None):
 
     f = lambda name: np.array([d[name] for _, d in pvt], float)
     ds.pvt = dict(tk=snap([m for m, _ in pvt]), lat=f("lat"), lon=f("lon"), h=f("height"), fix=f("fix"), flags=f("flags"),
-                  numsv=f("numsv"), hacc=f("hacc"), vacc=f("vacc"), vn=f("veln"), ve=f("vele"), pdop=f("pdop"))
+                  numsv=f("numsv"), hacc=f("hacc"), vacc=f("vacc"), vn=f("veln"), ve=f("vele"), vd=f("veld"), pdop=f("pdop"))
     n = min(len(sat), len(sat_ms))
     sc = np.array([len(r) for r in sat[:n]])
     alls = np.concatenate(sat[:n]) if n else np.zeros(0, ubx.SAT_REC)
     ds.sat = dict(tk=np.repeat(np.array(sat_ms[:n], np.int64), sc), gnss=alls["gnss"].copy(), sv=alls["sv"].copy(),
-                  az=alls["az"].astype(float), el=alls["el"].astype(float))
-    r = np.array(rf, float).reshape(-1, 5)
-    ds.rf = dict(tk=r[:, 0].astype(np.int64), block=r[:, 1], jam=r[:, 2], agc=r[:, 3], noise=r[:, 4])
+                  az=alls["az"].astype(float), el=alls["el"].astype(float), cno=alls["cno"].astype(float),
+                  used=(alls["flags"] & 8) > 0)   # NAV-SAT flags bit 3: svUsed
+    r = np.array(rf, float).reshape(-1, 6)
+    ds.rf = dict(tk=r[:, 0].astype(np.int64), block=r[:, 1], jam=r[:, 2], agc=r[:, 3], noise=r[:, 4], ant=r[:, 5])
+    r = np.array(dop, float).reshape(-1, 6)
+    ds.dop = dict(tk=r[:, 0].astype(np.int64), gdop=r[:, 1], pdop=r[:, 2], hdop=r[:, 3], vdop=r[:, 4], tdop=r[:, 5])
+    r = np.array(clock, float).reshape(-1, 5)
+    ds.clock = dict(tk=r[:, 0].astype(np.int64), bias=r[:, 1], drift=r[:, 2], tacc=r[:, 3], facc=r[:, 4])
+    ds.span_t = dict(tk=np.array([t for t, _, _ in span_t], np.int64), block=np.array([b for _, b, _ in span_t], int),
+                     spectrum=np.array([x for _, _, x in span_t]).reshape(-1, 256))
     ds.span = {i: dict(spectrum=span_sum[i] / span_n[i], center=span_info[i][0], span=span_info[i][1]) for i in span_sum}
     ds.overruns = int(max(over) - min(over)) if over else None
     ds.tx_errors = txerr
@@ -157,7 +193,13 @@ def _attach_azel(ds):
     raw["az"], raw["el"] = az, el
 
 
+def require_raw(ds):
+    if not len(ds.raw["tk"]):
+        raise ValueError(f"{ds.name} has no raw measurements: the receiver never had a fix while it recorded, so there is nothing to report.")
+
+
 def common_window(a, b):
+    require_raw(a), require_raw(b)
     t0 = max(a.raw["tk"].min(), b.raw["tk"].min())
     t1 = min(a.raw["tk"].max(), b.raw["tk"].max())
     if t1 <= t0:
@@ -275,10 +317,11 @@ def metrics(ds, turbine=None, ref_llh=None, affected=None):
     m["sats_rotor"] = int(len(np.unique(keys[sky & rotor])))
     m["sats_tower"] = int(len(np.unique(keys[sky & tower])))
 
-    m["nused"], m["pdop"] = _mean(pvt["numsv"]), _mean(pvt["pdop"])
+    good = valid_fix(pvt["fix"], pvt["flags"])
+    # no-fix epochs report PDOP 99.99 and hAcc ~4000 km; average them only over valid fixes
+    m["nused"], m["pdop"] = _mean(pvt["numsv"]), _mean(pvt["pdop"][good])
     m["fix"] = float(100 * np.mean((pvt["fix"] == 3) & ((pvt["flags"].astype(int) & 1) == 1))) if len(pvt["tk"]) else float("nan")
     m["ref_is_mean"] = ref_llh is None
-    good = pvt["fix"] >= 2
     ref = ref_llh if ref_llh is not None else (np.mean(pvt["lat"][good]), np.mean(pvt["lon"][good]), np.mean(pvt["h"][good]))
     e, n, u = llh_to_enu(pvt["lat"], pvt["lon"], pvt["h"], ref)
     h = np.hypot(e, n)[good]
@@ -286,7 +329,7 @@ def metrics(ds, turbine=None, ref_llh=None, affected=None):
     m["h_mean"], m["h_rms"], m["h_95"] = _mean(h), _rms(h), float(np.percentile(h, 95)) if len(h) else float("nan")
     m["v_mean"], m["v_rms"], m["v_95"] = _mean(v), _rms(v), float(np.percentile(v, 95)) if len(v) else float("nan")
     m["vel_rms"] = _rms(np.hypot(pvt["vn"], pvt["ve"])[good])
-    m["hacc"], m["vacc"] = _mean(pvt["hacc"]), _mean(pvt["vacc"])
+    m["hacc"], m["vacc"] = _mean(pvt["hacc"][good]), _mean(pvt["vacc"][good])
     m["jam_mean"] = _mean(ds.rf["jam"])
     m["jam_max"] = float(np.max(ds.rf["jam"])) if len(ds.rf["jam"]) else float("nan")
     arrays = dict(slip=slip, rotor=rotor, tower=tower, sky=sky, mp=mp, enu=(e, n, u), good=good)
@@ -319,18 +362,24 @@ def _sat_series(ds, band=0):
     return out
 
 
-def blade_search(fp, rf, window_s=120.0, fmin=0.2, fmax=2.0, threshold=10.0):
+def blade_search(fp, rf, window_s=120.0, fmin=0.2, fmax=2.0, threshold=10.0, local=4.0, spread=45.0):
     """Look for blade-rate modulation without knowing anything about the turbine.
 
     Every satellite's L1 C/N0 at the footprint receiver is cut into windows. A window is a hit when its
     spectrum has a peak between fmin and fmax more than `threshold` times the median level and the
-    reference receiver, tracking the same satellite at the same time, has no such peak. Hits must then
-    agree on one frequency (within 20%) in at least three windows to count as a detection."""
+    reference receiver, tracking the same satellite at the same time, has no such peak. The peak must
+    also be a real line: higher than the bins beside it and more than `local` times the level around
+    it, so the rising low-frequency end of a drifting signal does not count. Hits must then agree on
+    one frequency (within 20%), and at least half of them must sit within `spread` degrees of azimuth
+    of one direction, in at least three windows, to count as a detection: a turbine is in one place.
+
+    The counts at each stage are returned (n_spectral, n_rate, n_hit) so a report can show how often
+    the rule is met by chance, for example on a co-located baseline."""
     fs = fp.rate_hz
     fmax = min(fmax, 0.96 * fs / 2)
     wms, n = int(window_s * 1000), int(window_s * fs)
     A, B = _sat_series(fp), _sat_series(rf)
-    out = dict(segments=[], detected=False, n_windows=0, n_hit=0, wms=wms, t_start=0, window_s=window_s, fs=fs, A=A, B=B, sats=[])
+    out = dict(segments=[], detected=False, n_windows=0, n_spectral=0, n_rate=0, n_hit=0, wms=wms, t_start=0, window_s=window_s, fs=fs, A=A, B=B, sats=[])
     if not A or fmax <= fmin:
         return out
     t_start = out["t_start"] = int(min(v[0][0] for v in A.values()))
@@ -348,6 +397,8 @@ def blade_search(fp, rf, window_s=120.0, fmin=0.2, fmax=2.0, threshold=10.0):
                 continue
             pk = int(np.argmax(np.where(band, p, 0)))
             ratio = float(p[pk] / max(np.median(p[band]), 1e-3))
+            near = np.r_[p[max(pk - 10, 1):max(pk - 2, 1)], p[pk + 3:pk + 11]]   # the level around the peak, clear of its own skirts
+            line = bool(p[pk] >= p[pk - 1] and p[pk] >= p[min(pk + 1, len(p) - 1)] and len(near) and p[pk] > local * max(np.median(near), 1e-3))
             lo = t_start + int(wi) * wms
             jr = np.flatnonzero((tr >= lo) & (tr < lo + wms))
             ratio_ref = float("nan")
@@ -357,13 +408,25 @@ def blade_search(fp, rf, window_s=120.0, fmin=0.2, fmax=2.0, threshold=10.0):
             a = np.radians(az[j])
             segs.append(dict(key=k, wi=int(wi), t0=lo, t1=lo + wms, f=float(f[pk]), ratio=ratio, ratio_ref=ratio_ref,
                              az=float(np.degrees(np.arctan2(np.nanmean(np.sin(a)), np.nanmean(np.cos(a)))) % 360), el=float(np.nanmean(el[j])),
-                             hit=bool(ratio > threshold and not ratio_ref > threshold / 2)))
+                             hit=bool(ratio > threshold and line and not ratio_ref > threshold / 2)))
     out["n_windows"] = len(segs)
     hits = [g for g in segs if g["hit"]]
+    out["n_spectral"] = len(hits)
     if len(hits) >= 3:
         f0 = float(np.median([g["f"] for g in hits]))
         for g in hits:
             g["hit"] = abs(g["f"] / f0 - 1) < 0.2
+        hits = [g for g in hits if g["hit"]]
+    out["n_rate"] = len(hits) if len(hits) >= 3 else 0
+    if len(hits) >= 3:
+        # one place on the sky: the direction with the most hits within `spread` degrees must hold at least half of them
+        az = np.array([g["az"] for g in hits])
+        close = np.abs((az[:, None] - az[None, :] + 180) % 360 - 180) <= spread
+        best = close[int(np.argmax(close.sum(1)))]
+        if best.sum() < max(3, 0.5 * len(hits)):
+            best[:] = False
+        for g, keep in zip(hits, best):
+            g["hit"] = bool(keep)
         hits = [g for g in hits if g["hit"]]
     if len(hits) < 3:
         for g in segs:

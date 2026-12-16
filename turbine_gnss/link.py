@@ -57,6 +57,15 @@ def utc_now():
     return dt.datetime.now(dt.timezone.utc)
 
 
+def fsync_dir(path):
+    """Make a rename in path's folder survive a power cut."""
+    fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 class Live:
     """Latest decoded values for the display. Guarded by ReceiverLink.lock."""
 
@@ -92,6 +101,7 @@ class ReceiverLink:
         self.wlock = threading.Lock()
         self.flock = threading.Lock()   # guards the log file against close-while-writing
         self._last_flush = 0.0
+        self._last_sync = 0.0
         self.live = Live()
         self.stream = ubx.UbxStream()
         self.replies = queue.Queue()
@@ -165,9 +175,12 @@ class ReceiverLink:
                         try:
                             f.write(data)
                             self.log_bytes += len(data)
-                            if now - self._last_flush >= 1.0:   # at most a second of data is lost on a power cut
+                            if now - self._last_flush >= 1.0:
                                 f.flush()
                                 self._last_flush = now
+                            if now - self._last_sync >= 5.0:   # on the card, not just in the page cache:
+                                os.fsync(f.fileno())           # a power cut loses at most 5 s
+                                self._last_sync = now
                         except Exception as e:
                             self.error = f"Cannot write log file: {e}"
             frames = self.stream.feed(data)
@@ -186,7 +199,10 @@ class ReceiverLink:
         if key == ubx.NAV_PVT:
             d = ubx.decode_pvt(p)
             lv.pvt = d
-            if lv.last_itow is not None:
+            # Before the receiver knows the date and time (bits 0 and 1), iTOW is a free-running count that
+            # jumps once time is acquired; comparing across that jump reports days of lost epochs.
+            timed = d["valid"] & 3 == 3
+            if timed and lv.last_itow is not None:
                 step = (d["itow"] - lv.last_itow) % 604800000
                 if lv.rate_hz is None and 0 < step <= 1000:
                     lv.rate_hz = round(1000 / step)
@@ -194,9 +210,9 @@ class ReceiverLink:
                 if step > 1.5 * nominal:
                     lv.gaps += 1
                     lv.missing += int(round(step / nominal)) - 1
-            lv.last_itow = d["itow"]
+            lv.last_itow = d["itow"] if timed else None
             lv.epochs += 1
-            if d["fix"] >= 2:
+            if d["fix"] in (2, 3, 4) and d["flags"] & 1:   # rejected fixes (not gnssFixOK) stay off the plot
                 lv.positions.append((d["lat"], d["lon"], d["height"]))
         elif key == ubx.RXM_RAWX:
             hdr, meas = ubx.decode_rawx(p)
@@ -286,7 +302,7 @@ class ReceiverLink:
             else:
                 return False, ["The receiver rejected the configuration (no acknowledgement). Nothing is guaranteed to have changed."]
         lines.append(f"Applied {len(items)} settings: {f9p_config.describe(rate_hz)}.")
-        span = f9p_config.span_items(rate_hz)
+        span = f9p_config.span_items()
         if self._valset(span, layers):
             items += span
         else:
@@ -320,14 +336,15 @@ class ReceiverLink:
         return True, lines
 
     # ---- logging ----
-    def start_log(self, folder, session, role, extra=None, organize=True):
-        """Open a new log. With organize, files go to <folder>/<local date>/<session>/."""
+    def start_log(self, folder, session, role, extra=None, organize=True, name=None):
+        """Open a new log. With organize, files go to <folder>/<local date>/<session>/. `name` replaces
+        the default <time>_<session>_<role>_<receiver id> file name."""
         if organize:
             folder = session_dir(folder, session)
         os.makedirs(folder, exist_ok=True)
         now = utc_now()
         uid = self.live.uid or "unknownID"
-        base = os.path.join(folder, f"{now:%Y%m%d_%H%M%S}_{session}_{role}_{uid}")
+        base = os.path.join(folder, name or f"{now:%Y%m%d_%H%M%S}_{session}_{role}_{uid}")
         self.log_path = base + ".ubx"
         ver = self.live.ver or {}
         self.meta = dict(role=role, session=session, receiver_id=uid, firmware=ver.get("fw", ""), module=ver.get("module", ""),
@@ -343,8 +360,35 @@ class ReceiverLink:
         return self.log_path
 
     def _write_meta(self):
-        with open(os.path.splitext(self.log_path)[0] + ".json", "w") as f:
+        # write-then-rename, so a power cut leaves the old sidecar or the new one, never half of one
+        path = os.path.splitext(self.log_path)[0] + ".json"
+        with open(path + ".tmp", "w") as f:
             json.dump(self.meta, f, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(path + ".tmp", path)
+        fsync_dir(path)
+
+
+    def save_meta(self):
+        """Record the counts so far in the sidecar, while the log stays open."""
+        with self.lock:
+            lv = self.live
+            self.meta.update(epochs=lv.epochs, epoch_gaps=lv.gaps, missing_epochs=lv.missing, overruns=lv.overruns, bytes=self.log_bytes)
+        self._write_meta()
+
+    def rename_log(self, name):
+        """Give the open log (and its sidecars) a new file name in the same folder. Writing carries on
+        through the open handle. Returns the new .ubx path."""
+        with self.flock:
+            old = os.path.splitext(self.log_path)[0]
+            new = os.path.join(os.path.dirname(old), name)
+            for ext in (".ubx", ".json", "_fieldlog.csv"):
+                if os.path.exists(old + ext):
+                    os.replace(old + ext, new + ext)
+            self.log_path = new + ".ubx"
+            fsync_dir(self.log_path)
+        return self.log_path
 
     def stop_log(self):
         with self.flock:
@@ -357,11 +401,8 @@ class ReceiverLink:
             except OSError:
                 pass
             f.close()
-        with self.lock:
-            lv = self.live
-            self.meta.update(stop_utc=utc_now().isoformat(), epochs=lv.epochs, epoch_gaps=lv.gaps, missing_epochs=lv.missing,
-                             overruns=lv.overruns, bytes=self.log_bytes)
-        self._write_meta()
+        self.meta["stop_utc"] = utc_now().isoformat()
+        self.save_meta()
         return self.log_path
 
     @property

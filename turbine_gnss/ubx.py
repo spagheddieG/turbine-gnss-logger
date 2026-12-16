@@ -164,6 +164,11 @@ def decode_dop(p):
     return dict(itow=itow, gdop=g * 0.01, pdop=pd * 0.01, tdop=t * 0.01, vdop=v * 0.01, hdop=h * 0.01)
 
 
+def decode_clock(p):
+    itow, bias, drift, tacc, facc = struct.unpack_from("<IiiII", p, 0)
+    return dict(itow=itow, bias=bias, drift=drift, tacc=tacc, facc=facc * 1e-3)  # ns, ns/s, ns, ns/s
+
+
 def decode_rf(p):
     n = p[1]
     blocks = []
@@ -171,7 +176,7 @@ def decode_rf(p):
         o = 4 + 24 * k
         block_id, flags, ant_status, ant_power = struct.unpack_from("<BBBB", p, o)
         noise, agc, jam = struct.unpack_from("<HHB", p, o + 12)
-        blocks.append(dict(block=block_id, jam_state=flags & 3, noise=noise, agc=agc, jam=jam))
+        blocks.append(dict(block=block_id, jam_state=flags & 3, ant_status=ant_status, noise=noise, agc=agc, jam=jam))
     return blocks
 
 
