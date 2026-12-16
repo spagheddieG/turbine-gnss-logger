@@ -226,7 +226,7 @@ Copy the logger's `.json` and `_fieldlog.csv` files along with each `.ubx` file;
 | 1. Test overview | Summary table of both receivers, test record, deviations, turbine state, data integrity, co-located baseline |
 | 2. Footprint receiver | That receiver alone: metrics, signals by constellation, messages logged, and 11 figures (sky plot, C/N0 per satellite, C/N0 against elevation, cycle slips, tracking, DOP, position, multipath, clock, RF state, RF spectrum) |
 | 3. Reference receiver | The same, for the reference receiver |
-| 4. Differences | Footprint minus reference: metric table beside the baseline difference, 13 figures (C/N0 on the sky, by elevation, by satellite and over time; tracking; cycle slips; position; RF), the blade-rate search, and the measured evidence for each of the four questions |
+| 4. Differences | Footprint minus reference: metric table beside the baseline difference, 13 figures (C/N0 on the sky, by elevation, by satellite and over time; tracking; cycle slips; position; RF), and the measured evidence for each of the four questions |
 | 5. Engineer's assessment | Left for a person: results by turbine state, discussion, conclusions. Lists the limits of the data |
 | 6. Method and files | How each number was computed, and the input files |
 
@@ -242,7 +242,7 @@ Difference figures compare the same satellite over the same time bin at both sit
 | Turbine coordinates, hub height and rotor diameter (for US turbines, look them up in the US Wind Turbine Database) | Computes distance and bearing from the antenna's own logged position, then works as above |
 | Nothing | Finds the affected signals from the data: two-minute windows whose signal strength is modulated at a blade-like rate (0.2 to 2 Hz) that the reference receiver does not see. Reports the modulation rate, the implied rpm, and the direction on the sky where it clusters |
 
-The data-driven search runs in every mode, and on the baseline pair as a control (it should flag nothing there). A window must show a real spectral line, the windows must agree on one rate, and at least half must sit in one part of the sky; the report lists how many windows pass each stage, for the main session and the baseline side by side. With no measurements, still note two things in the site file because they cost nothing: `turbine_state` (was it turning?) and `position_note` (roughly where you stood). The search needs the rotor to be turning and a 5 Hz or faster log; signals the turbine blocks without modulating are not caught by it.
+The data-driven search runs in every mode, and on the baseline pair as a control (it should flag nothing there). A window must show a real spectral line, the windows must agree on one rate, and at least half must sit in one part of the sky. The report does not have a section on the search; its counts are in `metrics.json`. With no measurements, still note two things in the site file because they cost nothing: `turbine_state` (was it turning?) and `position_note` (roughly where you stood). The search needs the rotor to be turning and a 5 Hz or faster log; signals the turbine blocks without modulating are not caught by it.
 
 **Baseline.** Give both baseline files to get the "Baseline difference" column. A main-session difference is called attributable only when it is more than twice the baseline difference. Without a baseline the report says so and attributes nothing.
 

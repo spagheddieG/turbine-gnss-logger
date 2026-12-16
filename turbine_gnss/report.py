@@ -64,24 +64,6 @@ def _const_rows(ds, arr):
     return rows
 
 
-ANT_STATUS = {0: "initialising", 1: "unknown", 2: "OK", 3: "short circuit", 4: "open circuit"}
-
-
-def _signal_warnings(ds, m, who="The receiver"):
-    """Plain warnings for hardware faults the data gives away: an L2 band with nothing in it, or an antenna the receiver does not report as OK."""
-    out = []
-    if m["ntrk_L1"] > 0 and m["ntrk_L2"] < 0.25 * m["ntrk_L1"]:
-        out.append(f"{who} tracked {m['ntrk_L2']:.1f} L2 signals per epoch against {m['ntrk_L1']:.1f} on L1 (mean L2 C/N0 {_num(m['cno_L2'], 0)} dB-Hz). "
-                   "A dual-band antenna gives nearly as many L2 signals as L1, a few dB weaker. Check that the antenna and everything between it and the receiver pass the L2 band. "
-                   "Without L2 there is no code multipath measurement and no L2 cycle-slip count.")
-    ant = ds.rf["ant"][~np.isnan(ds.rf["ant"])] if len(ds.rf["tk"]) else []
-    if len(ant) and np.mean(ant != 2) > 0.01:
-        seen = ", ".join(f"{ANT_STATUS.get(int(v), int(v))} {100 * np.mean(ant == v):.0f}%" for v in np.unique(ant))
-        out.append(f"{who} did not report its antenna as OK throughout (MON-RF antenna status: {seen}). "
-                   "\"Open circuit\" or \"short circuit\" points to the antenna, its cable or a connector; \"unknown\" means this board cannot sense the antenna.")
-    return out
-
-
 def _inventory(full, t0, t1):
     """Message counts over the whole file against the configured rates: (logging run in seconds, table rows)."""
     meta = full.meta
@@ -169,7 +151,6 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
     figs = dict(
         sky=figures.fig_sky_cn0(fpt, rft, af, ar, turbine, figdir, stamp, search["segments"]),
         elev=figures.fig_cn0_elevation(fpt, rft, af, ar, turbine, figdir, stamp),
-        blade=figures.fig_blade(blade, figdir, stamp),
         slips=figures.fig_slips(fpt, rft, af, ar, turbine, figdir, stamp, search["segments"]),
         pos=figures.fig_position(fpt, rft, af, ar, mf, mr, figdir, stamp),
         sats=figures.fig_sats_pdop(fpt, rft, figdir, stamp),
@@ -201,18 +182,6 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
     vs_base = lambda k, dec: (f"baseline difference {_num(bd.get(k), dec)}" if base else "no baseline run")
     rx_f, rx_r = tw(fp.meta, "receiver_id", fp.name), tw(rf.meta, "receiver_id", rf.name)
 
-    if modulated:
-        s2 = (f"{search['n_hit']} of {search['n_windows']} two-minute signal windows ({100 * search['n_hit'] / search['n_windows']:.1f}%), on {len(search['sats'])} satellites, "
-              f"met the search rule: a spectral peak in the footprint C/N0 near {search['f_med']:.2f} Hz (range {search['f_lo']:.2f} to {search['f_hi']:.2f} Hz) "
-              f"with no matching peak at the reference for the same satellite and time. A three-blade rotor at that rate would turn at about {search['rpm3']:.0f} rpm."
-              + (f" The blade-passing frequency timed in the field log is {fbp[0]:.2f} Hz." if fbp else " No blade-pass timing was recorded to compare it with."))
-    elif search["n_windows"]:
-        s2 = (f"Nothing flagged. Of {search['n_windows']} two-minute signal windows, {search['n_spectral']} had a spectral peak between 0.2 and 2 Hz that was absent at the reference"
-              + (f", {search['n_rate']} of those agreed on one rate, and they did not sit in one part of the sky." if search["n_rate"] else
-                 ", and they did not agree on one rate." if search["n_spectral"] else "."))
-    else:
-        s2 = "Not run: the data rate or session length was too low for the search."
-
     B.append(("h1", "Part 1. Test overview"))
     B.append(("h2", "1.1 Summary of the data"))
     B.append(("p", f"Two receivers logged {hours * 60:.0f} minutes of concurrent data from {_hm(start)} to {_hm(stop)} UTC at {fp.rate_hz:g} Hz: "
@@ -233,7 +202,6 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
         ("Horizontal / vertical RMS error (m)", _cells(mf, ["h_rms", "v_rms"], 2), _cells(mr, ["h_rms", "v_rms"], 2), _cells(d, ["h_rms", "v_rms"], 2, True)),
         ("Jamming indicator, mean / max", _cells(mf, ["jam_mean", "jam_max"], 1), _cells(mr, ["jam_mean", "jam_max"], 1), _cells(d, ["jam_mean", "jam_max"], 1, True)),
     ]))
-    B.append(("pb", "Blade-rate search. ", s2))
     if math.isnan(mf["mp_L1"]) or math.isnan(mr["mp_L1"]):
         B.append(("note", "Code multipath is not available for at least one receiver: it needs the same satellite tracked on L1 and L2 for 30 s or more, and too few L2 signals were tracked (see the signals-per-epoch row)."))
 
@@ -279,7 +247,7 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
             rows.append((r.get("time_utc", "")[11:19] or r.get("time_utc", ""), r.get("seconds_for_10_blade_passes", ""), f, r.get("nacelle_heading_deg", ""), r.get("wind", ""), r.get("note", "")))
         B.append(("table", ["Time (UTC)", "Seconds for 10 blade passes", "Blade-pass frequency (Hz)", "Nacelle heading (deg)", "Wind", "Notes"], rows))
     else:
-        B.append(("p", f"No field log was kept. Observed state from the site file: {tw(test, 'turbine_state')}. The blade-rate search result is in section 4.6."))
+        B.append(("p", f"No field log was kept. Observed state from the site file: {tw(test, 'turbine_state')}."))
 
     B.append(("h2", "1.5 Data integrity"))
     gaps = lambda g: "0" if not g["gaps"] else "; ".join(f"{n} epoch(s) at {_hm(t)}" for t, n in g["gaps"][:5]) + (f"; and {len(g['gaps']) - 5} more" if len(g["gaps"]) > 5 else "")
@@ -293,13 +261,9 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
         ("Whole recording (UTC)", f"{_hm(fp.utc(fp.raw['tk'].min()))} to {_hm(fp.utc(fp.raw['tk'].max()))}", f"{_hm(rf.utc(rf.raw['tk'].min()))} to {_hm(rf.utc(rf.raw['tk'].max()))}"),
         ("Common time window used (UTC)", f"{_hm(start)} to {_hm(stop)}", f"{_hm(start)} to {_hm(stop)}"),
     ]))
-    for w in _signal_warnings(fpt, mf, "The footprint receiver") + _signal_warnings(rft, mr, "The reference receiver"):
-        B.append(("warn", w))
 
     B.append(("h2", "1.6 Co-located baseline"))
     if base:
-        B.append(("p", f"Blade-rate search on the baseline pair, as a control: {base['search']['n_hit']} of {base['search']['n_windows']} windows flagged. "
-                       "Both receivers sat together away from the turbine, so windows flagged here show how often the search rule is met with no turbine in view."))
         B.append(("p", f"Both receivers ran side by side for {base['minutes']:.0f} minutes. The differences below are the measured noise floor between the two units: main-session differences in Part 4 are listed beside them. Position error here is measured about each receiver's own mean."))
         B.append(("table", ["Metric", f"Receiver {base['names'][0]}", f"Receiver {base['names'][1]}", "Difference"],
                   [(lab, _cells(base["a"], keys, dec + 1 if dec < 3 else dec), _cells(base["b"], keys, dec + 1 if dec < 3 else dec), _cells(base["diff"], keys, dec + 1 if dec < 3 else dec)) for lab, keys, dec in BASELINE_ROWS]))
@@ -370,44 +334,14 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
         B.append(("p", "The RF spectrum comparison was not produced: MON-SPAN was not logged by both receivers."))
     fig(figures.fig_x_rf(fpt, rft, figdir, stamp), "RF front-end state at both sites against time: AGC gain, noise level and jamming indicator, per RF block.")
 
-    B.append(("h2", "4.6 Blade-rate search"))
-    B.append(("p", "The search looks at every satellite's L1 C/N0 in two-minute windows, in three stages. Spectral: the window's spectrum has a line between 0.2 and 2 Hz, "
-                   "more than 10 times the median of the band and 4 times the level around it, that the reference receiver does not show for the same satellite and time. "
-                   "Rate: the windows that pass agree on one frequency within 20%. Sky: at least half of those sit within 45 degrees of azimuth of one direction, since a turbine is in one place. "
-                   "Windows are flagged only if at least three pass all stages."))
-    B.append(("p", s2))
-    pct = lambda sr, k: f"{sr[k]} ({100 * sr[k] / sr['n_windows']:.1f}%)" if sr["n_windows"] else "0"
-    stages = [("Windows searched", "n_windows"), ("Passed the spectral stage", "n_spectral"), ("Agreed on one rate", "n_rate"), ("In one part of the sky: flagged", "n_hit")]
-    B.append(("table", ["Stage", "Main session", "Co-located baseline"],
-              [(lab, f"{search[k]:,}" if k == "n_windows" else pct(search, k),
-                "not run" if not base else f"{base['search'][k]:,}" if k == "n_windows" else pct(base["search"], k)) for lab, k in stages]))
-    B.append(("note", "The baseline column is the control: both receivers sat together away from the turbine, so anything it passes was passed by chance. Compare the two columns as rates."))
-    hits = {}
-    for g in search["segments"]:
-        if g["hit"]:
-            hits.setdefault(g["key"], []).append(g)
-    if hits:
-        B.append(("table", ["Satellite", "Windows flagged", "Peak frequency (Hz)", "Peak / median power", "Azimuth (deg)", "Elevation (deg)"],
-                  [(figures._sat_label(k), len(v), f"{min(x['f'] for x in v):.2f} to {max(x['f'] for x in v):.2f}", f"{np.median([x['ratio'] for x in v]):.0f}",
-                    f"{min(x['az'] for x in v):.0f} to {max(x['az'] for x in v):.0f}", f"{min(x['el'] for x in v):.0f} to {max(x['el'] for x in v):.0f}")
-                   for k, v in sorted(hits.items(), key=lambda kv: -len(kv[1]))[:15]]))
-        if len(hits) > 15:
-            B.append(("note", f"The table lists the 15 satellites with the most flagged windows, of {len(hits)}."))
-    if figs["blade"]:
-        cap = f"{blade['sat']} L1 C/N0 over 30 seconds of a flagged window ({blade['minutes']:.0f} minutes of flagged windows in total), and its spectrum at both sites."
-        if modulated and blade.get("peak"):
-            cap += f" Footprint C/N0 ranges from about {blade['dip_to']:.0f} to {blade['dip_from']:.0f} dB-Hz; the spectrum peaks at {blade['peak']:.2f} Hz."
-        fig(figs["blade"], cap)
-    if modulated:
-        B.append(("note", "A flagged window meets a statistical rule; it is not proof of a rotor. Check it against the baseline control (section 1.6), the field log, and where the flagged windows sit on the sky (Figure D1)."))
-
-    B.append(("h2", "4.7 Evidence for each study question"))
+    B.append(("h2", "4.6 Evidence for each study question"))
     B.append(("table", ["Question", "Measured", "Where to look"], [
         ("1. Does the turbine block or weaken signals?",
          f"Mean L1 C/N0 {_num(mf['cno_L1'], 1)} against {_num(mr['cno_L1'], 1)} dB-Hz ({_num(d.get('cno_L1'), 1, True)} dB; {vs_base('cno_L1', 1)})."
          + (f" {zone.capitalize()}: {_num(mf['cno_rotor_L1'], 1)} against {_num(mr['cno_rotor_L1'], 1)} dB-Hz ({_num(-rot_drop, 1, True)} dB)." if has_rotor else ""),
          "Figures D1 to D4; F1 to F3, R1 to R3"),
-        ("2. Does the rotor modulate the signals?", s2, "Section 4.6; Figure D1"),
+        ("2. Does the rotor modulate the signals?", "Not assessed automatically. A rotor in the signal path shows as a periodic dip in one satellite's C/N0 that the reference does not share.",
+         "Figure D4; the C/N0 per satellite figures in Parts 2 and 3"),
         ("3. Does the turbine increase cycle slips and multipath?",
          f"L1 cycle slips {mf['slipcount_L1']} against {mr['slipcount_L1']} ({mf['slips_L1']:.1f} against {mr['slips_L1']:.1f} per hour; {vs_base('slips_L1', 1)}). "
          f"MP1 RMS {_num(mf['mp_L1'], 2)} against {_num(mr['mp_L1'], 2)} m ({vs_base('mp_L1', 2)})."
@@ -424,7 +358,7 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
     B.append(("h2", "5.1 Results by turbine state"))
     B.append(("p", "[Engineer] Not produced automatically. If controlled turbine states were run (plan section 7), rerun this tool on each state's time window and compare the Part 4 tables."))
     B.append(("h2", "5.2 Discussion"))
-    B.append(("p", "[Engineer] Interpret the evidence in section 4.7 for each question: which differences exceed the baseline noise floor, which effects matter for the customer's use, and anything in the field log (vehicles, weather, turbine behaviour) that could explain a result."))
+    B.append(("p", "[Engineer] Interpret the evidence in section 4.6 for each question: which differences exceed the baseline noise floor, which effects matter for the customer's use, and anything in the field log (vehicles, weather, turbine behaviour) that could explain a result."))
     B.append(("h2", "5.3 Conclusions and recommendations"))
     B.append(("p", "[Engineer] State the conclusions for the customer and the recommended follow-up testing."))
     B.append(("h2", "5.4 Limits of this data"))
@@ -544,8 +478,6 @@ def run_single(path, site=None, out_dir="report", formats=("html", "docx", "pdf"
         ("Receiver output overruns (MON-COMMS)", "not logged" if integ["overruns"] is None else str(integ["overruns"]) + (" (transmit buffer errors flagged)" if integ["tx_errors"] else "")),
         ("Logger's own counts (epochs, gaps, overruns)", f"{tw(ds.meta, 'epochs')}, {tw(ds.meta, 'epoch_gaps')}, {tw(ds.meta, 'overruns')}"),
     ]))
-    for w in _signal_warnings(ds, m):
-        B.append(("warn", w))
     dur, inv = _inventory(full, t0, t1)
     B.append(("p", f"Every message in the file, over the whole logging run ({dur / 60:.1f} minutes). \"LOW\" marks a message logged at under 95% of its configured rate."))
     B.append(("table", INV_HEAD, inv))

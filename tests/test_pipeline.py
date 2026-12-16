@@ -203,7 +203,7 @@ class Report(unittest.TestCase):
             self.assertAlmostEqual(m["blade"]["peak_hz"], 0.65, delta=0.06)
             self.assertGreater(m["blade"]["ratio"], 8)
             figs = os.path.join(d, "report", "figures")
-            self.assertEqual(len(glob.glob(os.path.join(figs, "fig*.png"))), 7)
+            self.assertEqual(len(glob.glob(os.path.join(figs, "fig*.png"))), 6)
             self.assertEqual(len(glob.glob(os.path.join(figs, "delta_*.png"))), 6)   # footprint minus reference
             for role in ("footprint", "reference"):   # each receiver on its own
                 self.assertEqual(len(glob.glob(os.path.join(figs, f"{role}_*.png"))), 11, role)
@@ -336,18 +336,6 @@ class Windows(unittest.TestCase):
             with self.assertRaises(ValueError):
                 report.run_single(p["reference"], {}, os.path.join(d, "r"), ("html",), lambda m: None,
                                   window=(start + dt.timedelta(days=1), start + dt.timedelta(days=1, minutes=1)))
-
-
-class SignalWarnings(unittest.TestCase):
-    def test_missing_l2_and_a_bad_antenna_are_flagged(self):
-        import types
-        rf = lambda ant: types.SimpleNamespace(rf=dict(tk=np.arange(len(ant)), ant=np.array(ant, float)))
-        good = dict(ntrk_L1=30.0, ntrk_L2=24.0, cno_L2=38.0)
-        self.assertEqual(report._signal_warnings(rf([2] * 100), good), [])
-        w = report._signal_warnings(rf([2] * 50 + [4] * 50), dict(ntrk_L1=35.0, ntrk_L2=0.3, cno_L2=12.0), "The reference receiver")
-        self.assertEqual(len(w), 2)
-        self.assertIn("0.3 L2 signals per epoch against 35.0", w[0])
-        self.assertIn("open circuit 50%", w[1])
 
 
 class BladeSearchFalseAlarms(unittest.TestCase):
