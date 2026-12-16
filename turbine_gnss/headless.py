@@ -24,6 +24,8 @@ def parse(argv=None):
                     "name the file from GPS time and this machine's name (role taken from the name)")
     ap.add_argument("--name", help="field unit name (default: this machine's hostname)")
     ap.add_argument("--no-set-clock", action="store_true", help="field unit: do not set the system clock from GPS time")
+    ap.add_argument("--led", choices=["inverted", "normal"], default="inverted",
+                    help="field unit: status LED polarity (default inverted: on Ubuntu 24.04 for the Pi 5 the kernel's 'off' lights the ACT LED)")
     ap.add_argument("--role", choices=["footprint", "reference"], help="which receiver this is (required headless)")
     ap.add_argument("--session", choices=["baseline", "main"], default="main")
     ap.add_argument("--port", default="auto", help="serial port, or 'auto' (default), or 'demo' for the simulated receiver")
@@ -162,19 +164,23 @@ def run(a):
 
 
 class Led:
-    """The Pi's green activity LED as a status light: slow blink waiting, solid recording with a fix,
+    """The Pi's green activity LED as a status light: slow blink waiting, steady recording with a fix,
     fast blink error. Uses the kernel's timer trigger, which deploy/led-setup.sh hands to the service
-    user. Does nothing where there is no such LED (laptops, tests)."""
-    BLINK = {"wait": (1000, 1000), "ok": (1000, 0), "error": (100, 100)}   # delay_off 0 = steady on
+    user. Does nothing where there is no such LED (laptops, tests).
 
-    def __init__(self, path="/sys/class/leds/ACT"):
-        self.path, self.state = path, None
+    `inverted`: on Ubuntu 24.04 for the Pi 5 the ACT LED lights when the kernel turns it off, so the lit
+    and dark times are swapped. Steady is then "never on" in kernel terms (delay_on 0), which stays lit."""
+    BLINK = {"wait": (1000, 1000), "ok": (1000, 0), "error": (100, 100)}   # (lit ms, dark ms); dark 0 = steady
+
+    def __init__(self, path="/sys/class/leds/ACT", inverted=True):
+        self.path, self.state, self.inverted = path, None, inverted
 
     def set(self, state):
         if state == self.state:
             return
         self.state = state
-        on, off = self.BLINK[state]
+        lit, dark = self.BLINK[state]
+        on, off = (dark, lit) if self.inverted else (lit, dark)
         for name, val in (("delay_on", on), ("delay_off", off)):
             try:
                 with open(os.path.join(self.path, name), "w") as f:
@@ -213,7 +219,7 @@ def next_collect(root):
 def field(a):
     """Field unit: one collect per power-on. Returns a process exit code (systemd restarts on non-zero)."""
     from .link import DEMO_PORTS, ReceiverLink, auto_port
-    led = Led()
+    led = Led(inverted=a.led == "inverted")
     led.set("wait")
     host = a.name or socket.gethostname()
     role = a.role or next((r for r in ("footprint", "reference") if r in host), None)

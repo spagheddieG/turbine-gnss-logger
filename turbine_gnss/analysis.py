@@ -193,7 +193,13 @@ def _attach_azel(ds):
     raw["az"], raw["el"] = az, el
 
 
+def require_raw(ds):
+    if not len(ds.raw["tk"]):
+        raise ValueError(f"{ds.name} has no raw measurements: the receiver never had a fix while it recorded, so there is nothing to report.")
+
+
 def common_window(a, b):
+    require_raw(a), require_raw(b)
     t0 = max(a.raw["tk"].min(), b.raw["tk"].min())
     t1 = min(a.raw["tk"].max(), b.raw["tk"].max())
     if t1 <= t0:

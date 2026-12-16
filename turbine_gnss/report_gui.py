@@ -50,6 +50,66 @@ def generate(paths, out_dir, formats, progress=print, window=None, base_window=N
                       window, base_window)
 
 
+def collect_span(path):
+    """First and last fully resolved GPS time in a .ubx file, or None if the receiver never had the time."""
+    from . import ubx
+    from .headless import gps_utc
+    with open(path, "rb") as f:
+        data = f.read()
+    ts = [t for k, pl in ubx.iter_frames(data) if k == ubx.NAV_PVT for t in [gps_utc(ubx.decode_pvt(pl))] if t]
+    return (ts[0], ts[-1]) if ts else None
+
+
+def batch(folder, out_root=None, formats=("docx", "pdf", "html"), progress=print):
+    """A report for every collect under `folder`: a comparison report for each footprint and reference
+    collect that overlap in time, a single-receiver report for every collect left over. Reports that are
+    newer than their data are kept, so re-running after the next data pull only makes what changed.
+    Returns {report folder: "written" | "up to date" | "failed: <why>"}."""
+    from . import report
+    out_root = out_root or os.path.join(folder, "reports")
+    files = {}
+    for p in glob.glob(os.path.join(folder, "**", "*.ubx"), recursive=True):
+        name = os.path.basename(p)
+        if name not in files or os.path.getsize(p) > os.path.getsize(files[name]):
+            files[name] = p                      # the same collect pulled into two folders: keep the longer copy
+    spans = {}
+    for name, p in sorted(files.items()):
+        progress(f"Scanning {name}")
+        spans[p] = collect_span(p)
+    role = lambda p: next((r for r in ("footprint", "reference") if r in os.path.basename(p)), None)
+    stem = lambda p: os.path.splitext(os.path.basename(p))[0]
+    fps = [p for p in spans if role(p) == "footprint"]
+    rfs = [p for p in spans if role(p) == "reference"]
+    jobs = [(f, r) for f in fps for r in rfs
+            if spans[f] and spans[r] and spans[f][0] < spans[r][1] and spans[r][0] < spans[f][1]]
+    results, paired = {}, set()
+
+    def make(inputs, out):
+        if os.path.exists(os.path.join(out, "metrics.json")) and \
+                os.path.getmtime(os.path.join(out, "metrics.json")) > max(os.path.getmtime(i) for i in inputs):
+            results[out] = "up to date"
+            return True
+        progress(f"Report: {os.path.basename(out)}")
+        try:
+            if len(inputs) == 2:
+                report.run(inputs[0], inputs[1], {}, out, formats=formats, progress=progress)
+            else:
+                report.run_single(inputs[0], {}, out, formats, progress)
+        except ValueError as e:                  # e.g. the clocks overlap but the raw measurements do not
+            results[out] = f"failed: {e}"
+            return False
+        results[out] = "written"
+        return True
+
+    for f, r in jobs:
+        if make((f, r), os.path.join(out_root, f"{stem(f)}__vs__{stem(r)}")):
+            paired.update((f, r))
+    for p in sorted(spans):
+        if p not in paired:
+            make((p,), os.path.join(out_root, stem(p)))
+    return results
+
+
 def utc_time(text):
     """ISO date and time, read as UTC unless it names a zone: 2026-12-16T14:05:00 or '2026-12-16 14:05'."""
     import datetime as dt
@@ -189,6 +249,9 @@ def gui():
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Combine footprint and reference F9P logs into the turbine test report. "
                                              "Give only one main-session file for a single-receiver data report.")
+    ap.add_argument("--all", metavar="FOLDER", dest="all_folder",
+                    help="report on every collect under FOLDER: footprint and reference collects that overlap in time "
+                         "get a comparison report, the rest a single-receiver report; written to FOLDER/reports unless --out")
     ap.add_argument("--folder", help="data folder; picks the newest files that use the logger's naming")
     ap.add_argument("--footprint")
     ap.add_argument("--reference")
@@ -202,6 +265,11 @@ def main(argv=None):
     ap.add_argument("--baseline-window", nargs=2, type=utc_time, metavar=("START", "END"), dest="base_window",
                     help="UTC times of the co-located baseline; the baseline files may be the same files as the main session")
     a = ap.parse_args(argv)
+    if a.all_folder:
+        res = batch(a.all_folder, a.out, a.formats.split(","))
+        for out, state in res.items():
+            print(f"{state}: {out}")
+        return
     if not (a.folder or a.footprint or a.reference):
         return gui()
     paths = find_in_folder(a.folder) if a.folder else {}

@@ -9,6 +9,7 @@ import signal
 import struct
 import subprocess
 import sys
+import shutil
 import tempfile
 import time
 import unittest
@@ -202,8 +203,13 @@ class Report(unittest.TestCase):
             self.assertGreater(m["blade"]["ratio"], 8)
             figs = os.path.join(d, "report", "figures")
             self.assertEqual(len(glob.glob(os.path.join(figs, "fig*.png"))), 7)
-            for role in ("footprint", "reference"):   # per-receiver data appendix
-                self.assertEqual(len(glob.glob(os.path.join(figs, f"{role}_*.png"))), 10, role)
+            self.assertEqual(len(glob.glob(os.path.join(figs, "delta_*.png"))), 6)   # footprint minus reference
+            for role in ("footprint", "reference"):   # each receiver on its own
+                self.assertEqual(len(glob.glob(os.path.join(figs, f"{role}_*.png"))), 11, role)
+            html = open(out["html"], encoding="utf-8").read()
+            parts = [html.index(f">Part {n}. ") for n in range(1, 7)]
+            self.assertEqual(parts, sorted(parts))             # overview, footprint, reference, differences, assessment, method
+            self.assertNotIn("attributed to the site", html)    # evidence only: no verdicts
             # the reference file was written with three epochs missing
             rf = analysis.load_ubx(p["reference"])
             t0, t1 = analysis.common_window(analysis.load_ubx(p["footprint"]), rf)
@@ -234,10 +240,10 @@ class SingleReceiver(unittest.TestCase):
             p = simulator.write_demo(d, minutes=4, baseline_minutes=1)   # the reference drops epochs 1000 to 1002
             out_dir = os.path.join(d, "report")
             with contextlib.redirect_stdout(io.StringIO()):
-                report_gui.main(["--reference", p["reference"], "--out", out_dir, "--formats", "html"])
+                report_gui.main(["--reference", p["reference"], "--out", out_dir])   # every format: each writer must cope with a report that has no parts
             html = open(glob.glob(os.path.join(out_dir, "gnss_single_report_*.html"))[0], encoding="utf-8").read()
             m = json.load(open(os.path.join(out_dir, "metrics.json")))
-            self.assertEqual(len(glob.glob(os.path.join(out_dir, "figures", "rx_*.png"))), 10)
+            self.assertEqual(len(glob.glob(os.path.join(out_dir, "figures", "rx_*.png"))), 11)
         text = re.sub(r"data:[^\"']*", "", html)
         self.assertIn("One receiver only", text)
         self.assertNotIn("Footprint", text)             # nothing presented as a comparison
@@ -277,6 +283,17 @@ class FieldUnit(unittest.TestCase):
             self.assertEqual(self.run_field(d, "turbine-reference"), 0)
             self.assertEqual(json.load(open(glob.glob(os.path.join(d, "*.json"))[0]))["role"], "reference")
             self.assertEqual(self.run_field(d, "turbine-pi"), 2)   # neither role in the name: refuse
+
+    def test_led_steady_on_an_inverted_led_is_never_on_in_kernel_terms(self):
+        from turbine_gnss.headless import Led
+        with tempfile.TemporaryDirectory() as d:
+            read = lambda: tuple(int(open(os.path.join(d, f)).read()) for f in ("delay_on", "delay_off"))
+            Led(d, inverted=True).set("ok")
+            self.assertEqual(read(), (0, 1000))     # kernel off all the time: lit on the Pi 5 under Ubuntu
+            Led(d, inverted=False).set("ok")
+            self.assertEqual(read(), (1000, 0))
+            Led(d, inverted=True).set("wait")
+            self.assertEqual(read(), (1000, 1000))
 
     def test_no_name_until_time_is_fully_resolved(self):
         from turbine_gnss.headless import gps_utc
@@ -318,6 +335,26 @@ class Windows(unittest.TestCase):
             with self.assertRaises(ValueError):
                 report.run_single(p["reference"], {}, os.path.join(d, "r"), ("html",), lambda m: None,
                                   window=(start + dt.timedelta(days=1), start + dt.timedelta(days=1, minutes=1)))
+
+
+class Batch(unittest.TestCase):
+    def test_overlapping_collects_pair_up_and_the_rest_report_alone(self):
+        from turbine_gnss import report_gui
+        with tempfile.TemporaryDirectory() as d:
+            p = simulator.write_demo(d, minutes=2, baseline_minutes=1)
+            os.remove(p["baseline_reference"])   # leaves the baseline footprint collect with no partner
+            os.makedirs(os.path.join(d, "copy"))
+            shutil.copy(p["footprint"], os.path.join(d, "copy"))   # the same collect pulled twice
+            res = report_gui.batch(d, formats=("html",), progress=lambda m: None)
+            names = sorted(os.path.basename(k) for k in res)
+            self.assertEqual(len(names), 2)
+            self.assertIn("__vs__", names[1])          # main footprint with main reference
+            self.assertIn("baseline_footprint", names[0])
+            self.assertEqual(set(res.values()), {"written"})
+            open(os.path.join(d, "20261211_000000_turbine-reference_c0009_X.ubx"), "wb").close()   # never had a fix
+            again = report_gui.batch(d, formats=("html",), progress=lambda m: None)
+            self.assertTrue(again.pop(os.path.join(d, "reports", "20261211_000000_turbine-reference_c0009_X")).startswith("failed: "))
+            self.assertEqual(set(again.values()), {"up to date"})
 
 
 class NoTurbineMeasurements(unittest.TestCase):

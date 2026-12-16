@@ -169,6 +169,14 @@ python make_report.py --footprint FP.ubx --reference RF.ubx \
 
 You can also power-cycle both units between the baseline and the move, so each session is its own collect.
 
+To report on everything you have pulled in one go, point `--all` at the folder:
+
+```
+python make_report.py --all field_data
+```
+
+Each footprint collect that overlaps a reference collect in time gets a comparison report, and every other collect gets a single-receiver report, all under `field_data/reports/`. Files pulled twice into different folders count once (the larger copy). Reports newer than their data are skipped, so re-running after the next pull only redoes what changed. Batch reports have no baseline and no site file; use the commands above for the final report.
+
 To use a unit by hand over SSH, stop the service first, because it holds the receiver's port: `sudo systemctl stop turbine-logger`. Start it again with `sudo systemctl start turbine-logger`. To see its output: `journalctl -u turbine-logger -f`.
 
 ### Where the files go
@@ -210,6 +218,19 @@ python make_report.py --footprint A.ubx --reference B.ubx --baseline-footprint C
 ```
 
 Copy the logger's `.json` and `_fieldlog.csv` files along with each `.ubx` file; the report reads them.
+
+**What the report contains.** It presents the data as evidence and leaves the judgement to the engineer:
+
+| Part | Contents |
+| --- | --- |
+| 1. Test overview | Summary table of both receivers, test record, deviations, turbine state, data integrity, co-located baseline |
+| 2. Footprint receiver | That receiver alone: metrics, signals by constellation, messages logged, and 11 figures (sky plot, C/N0 per satellite, C/N0 against elevation, cycle slips, tracking, DOP, position, multipath, clock, RF state, RF spectrum) |
+| 3. Reference receiver | The same, for the reference receiver |
+| 4. Differences | Footprint minus reference: metric table beside the baseline difference, 13 figures (C/N0 on the sky, by elevation, by satellite and over time; tracking; cycle slips; position; RF), the blade-rate search, and the measured evidence for each of the four questions |
+| 5. Engineer's assessment | Left for a person: results by turbine state, discussion, conclusions. Lists the limits of the data |
+| 6. Method and files | How each number was computed, and the input files |
+
+Difference figures compare the same satellite over the same time bin at both sites, so satellite geometry cancels. The PDF has a contents page with page numbers and bookmarks.
 
 **Site file.** Copy `site_example.json` to `site.json` in the data folder and fill it in. It holds what the receivers cannot know: personnel, weather, turbine model and geometry, deviations from the plan. `reference_llh` is `[latitude, longitude, ellipsoidal height]` for each antenna from PPP or a survey; leave it `null` to measure position error about each session's mean (scatter only, no bias).
 
