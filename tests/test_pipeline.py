@@ -13,6 +13,7 @@ import shutil
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 import numpy as np
 
@@ -347,6 +348,36 @@ class SignalWarnings(unittest.TestCase):
         self.assertEqual(len(w), 2)
         self.assertIn("0.3 L2 signals per epoch against 35.0", w[0])
         self.assertIn("open circuit 50%", w[1])
+
+
+class BladeSearchFalseAlarms(unittest.TestCase):
+    def _pair(self, make, n_sats=12, minutes=10, fs=5):
+        """Two datasets seeing the same satellites; `make(i, t)` gives satellite i's footprint C/N0."""
+        import types
+        t = np.arange(int(minutes * 60 * fs)) * (1000 // fs)
+        rng = np.random.default_rng(3)
+        mk = lambda fn: {256 + i: (t, fn(i), np.full(len(t), 360.0 * i / n_sats), np.full(len(t), 40.0)) for i in range(n_sats)}
+        ds = types.SimpleNamespace(rate_hz=fs)
+        A, B = mk(lambda i: make(i, t / 1000, rng)), mk(lambda i: 42 + rng.normal(0, 0.5, len(t)))
+        with unittest.mock.patch.object(analysis, "_sat_series", side_effect=[A, B]):
+            return analysis.blade_search(ds, ds)
+
+    def test_slow_drift_is_not_a_blade_rate(self):
+        # a random walk has a spectrum that rises toward low frequency: strong at 0.2 Hz, but no line
+        s = self._pair(lambda i, t, rng: np.round(40 + np.cumsum(rng.normal(0, 0.15, len(t)))), n_sats=40)
+        self.assertFalse(s["detected"])
+        self.assertLess(s["n_spectral"], 0.1 * s["n_windows"])   # 45% of these windows pass without the line test
+
+    def test_modulation_scattered_round_the_sky_is_not_one_turbine(self):
+        s = self._pair(lambda i, t, rng: 42 + 3 * np.sin(2 * np.pi * 0.6 * t) + rng.normal(0, 0.5, len(t)))
+        self.assertGreater(s["n_rate"], 20)      # every satellite, at every azimuth, wobbles at 0.6 Hz
+        self.assertFalse(s["detected"])
+
+    def test_modulation_in_one_direction_is_found(self):
+        s = self._pair(lambda i, t, rng: 42 + (3 * np.sin(2 * np.pi * 0.6 * t) if i < 2 else 0) + rng.normal(0, 0.5, len(t)))
+        self.assertTrue(s["detected"])
+        self.assertAlmostEqual(s["f_med"], 0.6, delta=0.03)
+        self.assertEqual(s["n_hit"], s["n_rate"])
 
 
 class Batch(unittest.TestCase):

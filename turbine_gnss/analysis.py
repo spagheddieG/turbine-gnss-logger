@@ -362,18 +362,24 @@ def _sat_series(ds, band=0):
     return out
 
 
-def blade_search(fp, rf, window_s=120.0, fmin=0.2, fmax=2.0, threshold=10.0):
+def blade_search(fp, rf, window_s=120.0, fmin=0.2, fmax=2.0, threshold=10.0, local=4.0, spread=45.0):
     """Look for blade-rate modulation without knowing anything about the turbine.
 
     Every satellite's L1 C/N0 at the footprint receiver is cut into windows. A window is a hit when its
     spectrum has a peak between fmin and fmax more than `threshold` times the median level and the
-    reference receiver, tracking the same satellite at the same time, has no such peak. Hits must then
-    agree on one frequency (within 20%) in at least three windows to count as a detection."""
+    reference receiver, tracking the same satellite at the same time, has no such peak. The peak must
+    also be a real line: higher than the bins beside it and more than `local` times the level around
+    it, so the rising low-frequency end of a drifting signal does not count. Hits must then agree on
+    one frequency (within 20%), and at least half of them must sit within `spread` degrees of azimuth
+    of one direction, in at least three windows, to count as a detection: a turbine is in one place.
+
+    The counts at each stage are returned (n_spectral, n_rate, n_hit) so a report can show how often
+    the rule is met by chance, for example on a co-located baseline."""
     fs = fp.rate_hz
     fmax = min(fmax, 0.96 * fs / 2)
     wms, n = int(window_s * 1000), int(window_s * fs)
     A, B = _sat_series(fp), _sat_series(rf)
-    out = dict(segments=[], detected=False, n_windows=0, n_hit=0, wms=wms, t_start=0, window_s=window_s, fs=fs, A=A, B=B, sats=[])
+    out = dict(segments=[], detected=False, n_windows=0, n_spectral=0, n_rate=0, n_hit=0, wms=wms, t_start=0, window_s=window_s, fs=fs, A=A, B=B, sats=[])
     if not A or fmax <= fmin:
         return out
     t_start = out["t_start"] = int(min(v[0][0] for v in A.values()))
@@ -391,6 +397,8 @@ def blade_search(fp, rf, window_s=120.0, fmin=0.2, fmax=2.0, threshold=10.0):
                 continue
             pk = int(np.argmax(np.where(band, p, 0)))
             ratio = float(p[pk] / max(np.median(p[band]), 1e-3))
+            near = np.r_[p[max(pk - 10, 1):max(pk - 2, 1)], p[pk + 3:pk + 11]]   # the level around the peak, clear of its own skirts
+            line = bool(p[pk] >= p[pk - 1] and p[pk] >= p[min(pk + 1, len(p) - 1)] and len(near) and p[pk] > local * max(np.median(near), 1e-3))
             lo = t_start + int(wi) * wms
             jr = np.flatnonzero((tr >= lo) & (tr < lo + wms))
             ratio_ref = float("nan")
@@ -400,13 +408,25 @@ def blade_search(fp, rf, window_s=120.0, fmin=0.2, fmax=2.0, threshold=10.0):
             a = np.radians(az[j])
             segs.append(dict(key=k, wi=int(wi), t0=lo, t1=lo + wms, f=float(f[pk]), ratio=ratio, ratio_ref=ratio_ref,
                              az=float(np.degrees(np.arctan2(np.nanmean(np.sin(a)), np.nanmean(np.cos(a)))) % 360), el=float(np.nanmean(el[j])),
-                             hit=bool(ratio > threshold and not ratio_ref > threshold / 2)))
+                             hit=bool(ratio > threshold and line and not ratio_ref > threshold / 2)))
     out["n_windows"] = len(segs)
     hits = [g for g in segs if g["hit"]]
+    out["n_spectral"] = len(hits)
     if len(hits) >= 3:
         f0 = float(np.median([g["f"] for g in hits]))
         for g in hits:
             g["hit"] = abs(g["f"] / f0 - 1) < 0.2
+        hits = [g for g in hits if g["hit"]]
+    out["n_rate"] = len(hits) if len(hits) >= 3 else 0
+    if len(hits) >= 3:
+        # one place on the sky: the direction with the most hits within `spread` degrees must hold at least half of them
+        az = np.array([g["az"] for g in hits])
+        close = np.abs((az[:, None] - az[None, :] + 180) % 360 - 180) <= spread
+        best = close[int(np.argmax(close.sum(1)))]
+        if best.sum() < max(3, 0.5 * len(hits)):
+            best[:] = False
+        for g, keep in zip(hits, best):
+            g["hit"] = bool(keep)
         hits = [g for g in hits if g["hit"]]
     if len(hits) < 3:
         for g in segs:

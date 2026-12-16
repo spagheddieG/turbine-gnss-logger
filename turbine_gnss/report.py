@@ -207,7 +207,9 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
               f"with no matching peak at the reference for the same satellite and time. A three-blade rotor at that rate would turn at about {search['rpm3']:.0f} rpm."
               + (f" The blade-passing frequency timed in the field log is {fbp[0]:.2f} Hz." if fbp else " No blade-pass timing was recorded to compare it with."))
     elif search["n_windows"]:
-        s2 = f"None of the {search['n_windows']} two-minute signal windows showed a consistent periodic peak between 0.2 and 2 Hz that was absent at the reference."
+        s2 = (f"Nothing flagged. Of {search['n_windows']} two-minute signal windows, {search['n_spectral']} had a spectral peak between 0.2 and 2 Hz that was absent at the reference"
+              + (f", {search['n_rate']} of those agreed on one rate, and they did not sit in one part of the sky." if search["n_rate"] else
+                 ", and they did not agree on one rate." if search["n_spectral"] else "."))
     else:
         s2 = "Not run: the data rate or session length was too low for the search."
 
@@ -369,9 +371,17 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
     fig(figures.fig_x_rf(fpt, rft, figdir, stamp), "RF front-end state at both sites against time: AGC gain, noise level and jamming indicator, per RF block.")
 
     B.append(("h2", "4.6 Blade-rate search"))
-    B.append(("p", "The search looks at every satellite's L1 C/N0 in two-minute windows. A window is flagged when its spectrum has a peak between 0.2 and 2 Hz more than 10 times the median, "
-                   "the reference receiver shows no such peak for the same satellite and time, and at least three windows agree on the rate within 20%."))
+    B.append(("p", "The search looks at every satellite's L1 C/N0 in two-minute windows, in three stages. Spectral: the window's spectrum has a line between 0.2 and 2 Hz, "
+                   "more than 10 times the median of the band and 4 times the level around it, that the reference receiver does not show for the same satellite and time. "
+                   "Rate: the windows that pass agree on one frequency within 20%. Sky: at least half of those sit within 45 degrees of azimuth of one direction, since a turbine is in one place. "
+                   "Windows are flagged only if at least three pass all stages."))
     B.append(("p", s2))
+    pct = lambda sr, k: f"{sr[k]} ({100 * sr[k] / sr['n_windows']:.1f}%)" if sr["n_windows"] else "0"
+    stages = [("Windows searched", "n_windows"), ("Passed the spectral stage", "n_spectral"), ("Agreed on one rate", "n_rate"), ("In one part of the sky: flagged", "n_hit")]
+    B.append(("table", ["Stage", "Main session", "Co-located baseline"],
+              [(lab, f"{search[k]:,}" if k == "n_windows" else pct(search, k),
+                "not run" if not base else f"{base['search'][k]:,}" if k == "n_windows" else pct(base["search"], k)) for lab, k in stages]))
+    B.append(("note", "The baseline column is the control: both receivers sat together away from the turbine, so anything it passes was passed by chance. Compare the two columns as rates."))
     hits = {}
     for g in search["segments"]:
         if g["hit"]:
@@ -432,7 +442,7 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
     files = [("", f"Footprint file: {fp.name}"), ("", f"Reference file: {rf.name}")]
     if base:
         files += [("", f"Baseline files: {os.path.basename(base_fp)}; {os.path.basename(base_rf)}")]
-    files += [("", f"Analysis: turbine_gnss {__version__}; cycle slips counted as carrier lock-time resets; multipath from dual-frequency code-minus-carrier combinations with the mean removed per arc (arcs under 30 s dropped); observations below {analysis.MIN_EL:g} degrees elevation excluded; blade-rate search over two-minute windows of each satellite's L1 C/N0 (peak between 0.2 and 2 Hz more than 10 times the median, absent at the reference, at least three windows agreeing within 20%)."),
+    files += [("", f"Analysis: turbine_gnss {__version__}; cycle slips counted as carrier lock-time resets; multipath from dual-frequency code-minus-carrier combinations with the mean removed per arc (arcs under 30 s dropped); observations below {analysis.MIN_EL:g} degrees elevation excluded; blade-rate search over two-minute windows of each satellite's L1 C/N0 (a line between 0.2 and 2 Hz more than 10 times the band median and 4 times the level around it, absent at the reference; at least three windows agreeing on the rate within 20%, at least half of them within 45 degrees of azimuth of one direction)."),
               ("", "Position, velocity and reported-accuracy figures, and the PDOP and hAcc/vAcc metrics, use only epochs the receiver flagged as a valid fix (gnssFixOK)."),
               ("", "Reference coordinates: " + ("supplied in the site file" if not (mf["ref_is_mean"] or mr["ref_is_mean"]) else "session mean position (scatter only)") + "."),
               ("", "[Engineer] Attach site photos, sky-view photos and the scanned field log sheets.")]
