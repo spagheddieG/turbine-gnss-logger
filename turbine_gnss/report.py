@@ -64,6 +64,24 @@ def _const_rows(ds, arr):
     return rows
 
 
+ANT_STATUS = {0: "initialising", 1: "unknown", 2: "OK", 3: "short circuit", 4: "open circuit"}
+
+
+def _signal_warnings(ds, m, who="The receiver"):
+    """Plain warnings for hardware faults the data gives away: an L2 band with nothing in it, or an antenna the receiver does not report as OK."""
+    out = []
+    if m["ntrk_L1"] > 0 and m["ntrk_L2"] < 0.25 * m["ntrk_L1"]:
+        out.append(f"{who} tracked {m['ntrk_L2']:.1f} L2 signals per epoch against {m['ntrk_L1']:.1f} on L1 (mean L2 C/N0 {_num(m['cno_L2'], 0)} dB-Hz). "
+                   "A dual-band antenna gives nearly as many L2 signals as L1, a few dB weaker. Check that the antenna and everything between it and the receiver pass the L2 band. "
+                   "Without L2 there is no code multipath measurement and no L2 cycle-slip count.")
+    ant = ds.rf["ant"][~np.isnan(ds.rf["ant"])] if len(ds.rf["tk"]) else []
+    if len(ant) and np.mean(ant != 2) > 0.01:
+        seen = ", ".join(f"{ANT_STATUS.get(int(v), int(v))} {100 * np.mean(ant == v):.0f}%" for v in np.unique(ant))
+        out.append(f"{who} did not report its antenna as OK throughout (MON-RF antenna status: {seen}). "
+                   "\"Open circuit\" or \"short circuit\" points to the antenna, its cable or a connector; \"unknown\" means this board cannot sense the antenna.")
+    return out
+
+
 def _inventory(full, t0, t1):
     """Message counts over the whole file against the configured rates: (logging run in seconds, table rows)."""
     meta = full.meta
@@ -273,6 +291,8 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
         ("Whole recording (UTC)", f"{_hm(fp.utc(fp.raw['tk'].min()))} to {_hm(fp.utc(fp.raw['tk'].max()))}", f"{_hm(rf.utc(rf.raw['tk'].min()))} to {_hm(rf.utc(rf.raw['tk'].max()))}"),
         ("Common time window used (UTC)", f"{_hm(start)} to {_hm(stop)}", f"{_hm(start)} to {_hm(stop)}"),
     ]))
+    for w in _signal_warnings(fpt, mf, "The footprint receiver") + _signal_warnings(rft, mr, "The reference receiver"):
+        B.append(("warn", w))
 
     B.append(("h2", "1.6 Co-located baseline"))
     if base:
@@ -514,6 +534,8 @@ def run_single(path, site=None, out_dir="report", formats=("html", "docx", "pdf"
         ("Receiver output overruns (MON-COMMS)", "not logged" if integ["overruns"] is None else str(integ["overruns"]) + (" (transmit buffer errors flagged)" if integ["tx_errors"] else "")),
         ("Logger's own counts (epochs, gaps, overruns)", f"{tw(ds.meta, 'epochs')}, {tw(ds.meta, 'epoch_gaps')}, {tw(ds.meta, 'overruns')}"),
     ]))
+    for w in _signal_warnings(ds, m):
+        B.append(("warn", w))
     dur, inv = _inventory(full, t0, t1)
     B.append(("p", f"Every message in the file, over the whole logging run ({dur / 60:.1f} minutes). \"LOW\" marks a message logged at under 95% of its configured rate."))
     B.append(("table", INV_HEAD, inv))

@@ -337,6 +337,18 @@ class Windows(unittest.TestCase):
                                   window=(start + dt.timedelta(days=1), start + dt.timedelta(days=1, minutes=1)))
 
 
+class SignalWarnings(unittest.TestCase):
+    def test_missing_l2_and_a_bad_antenna_are_flagged(self):
+        import types
+        rf = lambda ant: types.SimpleNamespace(rf=dict(tk=np.arange(len(ant)), ant=np.array(ant, float)))
+        good = dict(ntrk_L1=30.0, ntrk_L2=24.0, cno_L2=38.0)
+        self.assertEqual(report._signal_warnings(rf([2] * 100), good), [])
+        w = report._signal_warnings(rf([2] * 50 + [4] * 50), dict(ntrk_L1=35.0, ntrk_L2=0.3, cno_L2=12.0), "The reference receiver")
+        self.assertEqual(len(w), 2)
+        self.assertIn("0.3 L2 signals per epoch against 35.0", w[0])
+        self.assertIn("open circuit 50%", w[1])
+
+
 class Batch(unittest.TestCase):
     def test_overlapping_collects_pair_up_and_the_rest_report_alone(self):
         from turbine_gnss import report_gui
