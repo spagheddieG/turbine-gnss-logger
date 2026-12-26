@@ -507,16 +507,26 @@ class LoggerApp:
             if not messagebox.askyesno("Stop logging", "Stop logging and close the file?"):
                 return
             path = self.link.stop_log()
-            self.file_lbl.configure(text=f"Closed {_mid(os.path.basename(path))}", fg=MUTED)
-            self.say(f"Stopped. File closed: {path} ({os.path.getsize(path) / 1e6:.1f} MB)")
+            if path:
+                self.file_lbl.configure(text=f"Closed {_mid(os.path.basename(path))}", fg=MUTED)
+                self.say(f"Stopped. File closed: {path} ({os.path.getsize(path) / 1e6:.1f} MB)")
             self.set_buttons()
             return
-        lv = self.link.live
-        if lv.pvt is None or not lv.counts.get("RXM-RAWX"):
+        with self.link.lock:
+            has_raw = self.link.live.pvt is not None and self.link.live.counts.get("RXM-RAWX", 0) > 0
+        if not has_raw:
             if not messagebox.askyesno("Start logging", "No raw measurement data (RXM-RAWX) is arriving. The receiver may not be configured.\n\nStart logging anyway?"):
                 return
-        extra = dict(antenna_height_m=self.ant_h_var.get(), antenna=self.ant_var.get())
-        extra.update({k: v.get() for k, v in self.geo.items() if v.get().strip()})
+        extra = dict(antenna=self.ant_var.get().strip())
+        for key, raw_val, label in [("antenna_height_m", self.ant_h_var.get(), "Antenna height")] + [
+                (k, v.get(), k.replace("_", " ")) for k, v in self.geo.items()]:
+            txt = raw_val.strip()
+            if txt:
+                try:
+                    extra[key] = float(txt)
+                except ValueError:
+                    messagebox.showwarning("Start logging", f"{label} must be a number (got {txt!r}).")
+                    return
         try:
             path = self.link.start_log(self.folder_var.get(), self.session_var.get(), self.role_var.get(), extra)
         except OSError as e:
@@ -600,7 +610,7 @@ class LoggerApp:
         s.configure(text=sub)
 
     def update_status(self, s):
-        now = time.time()
+        now = time.monotonic()
         if s is None:
             self.pill.configure(text="NOT CONNECTED", bg=IDLE)
             self.clock.configure(text=time.strftime("%H:%M:%S UTC", time.gmtime()), fg=HEADER_MUTED)
@@ -618,8 +628,8 @@ class LoggerApp:
         else:
             pill = ("RECEIVING · NOT LOGGING", ACCENT)
         self.pill.configure(text=pill[0], bg=pill[1])
-        if logging:
-            el = int(now - self.link.log_start)
+        if logging and self.link.log_start is not None:
+            el = max(0, int(now - self.link.log_start))
             self.clock.configure(text=f"{el // 3600:d}:{el % 3600 // 60:02d}:{el % 60:02d}   {self.link.log_bytes / 1e6:.1f} MB", fg=HEADER_FG)
         else:
             self.clock.configure(text=time.strftime("%H:%M:%S UTC", time.gmtime()), fg=HEADER_MUTED)
@@ -636,18 +646,20 @@ class LoggerApp:
                 self._tile(k, "–", "waiting for NAV-PVT")
         l1 = [v["L1"] for v in s["cno"].values() if "L1" in v]
         l2 = [v["L2"] for v in s["cno"].values() if "L2" in v]
-        self._tile("cno", f"{np.mean(l1):.1f} / {np.mean(l2):.1f}" if l1 and l2 else "–", "L1 / L2 (dB-Hz)")
+        l1_s = f"{np.mean(l1):.1f}" if l1 else "–"
+        l2_s = f"{np.mean(l2):.1f}" if l2 else "–"
+        self._tile("cno", f"{l1_s} / {l2_s}" if (l1 or l2) else "–", "L1 / L2 (dB-Hz)")
         self._tile("signals", f"{len(l1)} / {len(l2)}", "L1 / L2 tracked")
         if logging:
             self._tile("epochs", f"{s['epochs']:,}", f"at {s['rate'] or '?'} Hz")
         else:
             self._tile("epochs", "–", "not logging")
-        jam = " / ".join(str(s["jam"].get(b, "–")) for b in (0, 1))
+        jam = " / ".join(str(s["jam"].get(b, "–")) for b in (0, 1)) if s["jam"] else ""
         if problem:
             text = f"{s['gaps']} gap{'s' if s['gaps'] != 1 else ''}" if s["gaps"] else "Overruns"
             self._tile("health", text, f"{s['missing']} lost · {s['overruns']} overrun", BAD)
         else:
-            self._tile("health", "OK", "no gaps", GOOD)
+            self._tile("health", "OK", f"no gaps · jam {jam}" if jam else "no gaps", GOOD)
 
     # ---- plots ----
     @staticmethod

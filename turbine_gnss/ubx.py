@@ -7,9 +7,11 @@ SYNC = b"\xb5\x62"
 
 # (class, id)
 NAV_PVT = (0x01, 0x07)
+NAV_STATUS = (0x01, 0x03)
 NAV_DOP = (0x01, 0x04)
 NAV_CLOCK = (0x01, 0x22)
 NAV_SAT = (0x01, 0x35)
+NAV_COV = (0x01, 0x36)
 NAV_SIG = (0x01, 0x43)
 RXM_RAWX = (0x02, 0x15)
 RXM_SFRBX = (0x02, 0x13)
@@ -21,13 +23,14 @@ MON_VER = (0x0A, 0x04)
 MON_SPAN = (0x0A, 0x31)
 MON_COMMS = (0x0A, 0x36)
 MON_RF = (0x0A, 0x38)
+MON_SYS = (0x0A, 0x39)
 SEC_UNIQID = (0x27, 0x03)
 
 NAMES = {
-    NAV_PVT: "NAV-PVT", NAV_DOP: "NAV-DOP", NAV_CLOCK: "NAV-CLOCK", NAV_SAT: "NAV-SAT", NAV_SIG: "NAV-SIG",
-    RXM_RAWX: "RXM-RAWX", RXM_SFRBX: "RXM-SFRBX", ACK_ACK: "ACK-ACK", ACK_NAK: "ACK-NAK",
-    CFG_VALSET: "CFG-VALSET", CFG_VALGET: "CFG-VALGET", MON_VER: "MON-VER", MON_SPAN: "MON-SPAN",
-    MON_COMMS: "MON-COMMS", MON_RF: "MON-RF", SEC_UNIQID: "SEC-UNIQID",
+    NAV_PVT: "NAV-PVT", NAV_STATUS: "NAV-STATUS", NAV_DOP: "NAV-DOP", NAV_CLOCK: "NAV-CLOCK", NAV_SAT: "NAV-SAT",
+    NAV_COV: "NAV-COV", NAV_SIG: "NAV-SIG", RXM_RAWX: "RXM-RAWX", RXM_SFRBX: "RXM-SFRBX", ACK_ACK: "ACK-ACK",
+    ACK_NAK: "ACK-NAK", CFG_VALSET: "CFG-VALSET", CFG_VALGET: "CFG-VALGET", MON_VER: "MON-VER", MON_SPAN: "MON-SPAN",
+    MON_COMMS: "MON-COMMS", MON_RF: "MON-RF", MON_SYS: "MON-SYS", SEC_UNIQID: "SEC-UNIQID",
 }
 
 RAWX_MEAS = np.dtype([
@@ -164,6 +167,29 @@ def decode_dop(p):
     return dict(itow=itow, gdop=g * 0.01, pdop=pd * 0.01, tdop=t * 0.01, vdop=v * 0.01, hdop=h * 0.01)
 
 
+def decode_clock(p):
+    itow, bias, drift, tacc, facc = struct.unpack_from("<IiiII", p, 0)
+    return dict(itow=itow, bias=bias, drift=drift, tacc=tacc, facc=facc * 1e-3)  # ns, ns/s, ns, ns/s
+
+
+def decode_status(p):
+    itow, fix, flags, fix_stat, flags2, ttff, msss = struct.unpack_from("<IBBBBII", p, 0)
+    return dict(itow=itow, fix=fix, flags=flags, spoof=(flags2 >> 3) & 3, ttff=ttff, msss=msss)
+
+
+def decode_cov(p):
+    f = struct.unpack_from("<IBBB9s6f6f", p, 0)
+    return dict(itow=f[0], pos_valid=bool(f[2]), vel_valid=bool(f[3]),
+                nn=f[5], ne=f[6], nd=f[7], ee=f[8], ed=f[9], dd=f[10],
+                vnn=f[11], vne=f[12], vnd=f[13], vee=f[14], ved=f[15], vdd=f[16])
+
+
+def decode_sys(p):
+    f = struct.unpack_from("<8BIHHHb5s", p, 0)
+    return dict(boot=f[1], cpu=f[2], cpu_max=f[3], mem=f[4], mem_max=f[5],
+                io=f[6], io_max=f[7], runtime=f[8], notices=f[9], warns=f[10], errors=f[11], temp=f[12])
+
+
 def decode_rf(p):
     n = p[1]
     blocks = []
@@ -171,7 +197,7 @@ def decode_rf(p):
         o = 4 + 24 * k
         block_id, flags, ant_status, ant_power = struct.unpack_from("<BBBB", p, o)
         noise, agc, jam = struct.unpack_from("<HHB", p, o + 12)
-        blocks.append(dict(block=block_id, jam_state=flags & 3, noise=noise, agc=agc, jam=jam))
+        blocks.append(dict(block=block_id, jam_state=flags & 3, ant_status=ant_status, noise=noise, agc=agc, jam=jam))
     return blocks
 
 
@@ -190,8 +216,10 @@ def decode_comms(p):
     n = p[1]
     overruns = 0
     for k in range(n):
-        overruns += struct.unpack_from("<H", p, 8 + 40 * k + 18)[0]
-    # txErrors bits: 0 mem, 1 alloc, 3..4 outputPort
+        off = 8 + 40 * k + 18
+        if off + 2 <= len(p):
+            overruns += struct.unpack_from("<H", p, off)[0]
+    # txErrors bits: 0 mem, 1 alloc (output buffer overflow); overrunErrs is port RX overrun timeslots
     return dict(tx_errors=p[2] & 0x03, overruns=overruns)
 
 

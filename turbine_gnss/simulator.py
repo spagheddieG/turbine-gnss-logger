@@ -138,7 +138,10 @@ class SimReceiver:
         meas = np.zeros(len(idx), ubx.RAWX_MEAS)
         s, b = idx[:, 0], idx[:, 1]
         meas["pr"], meas["cp"], meas["cno"] = pr[s, b], cp[s, b], cno[s, b]
+        meas["do"] = rng.normal(0.0, 0.25 + 0.5 * rotor[s])
         meas["gnss"], meas["sv"], meas["sig"], meas["freq"] = sky.gnss[s], sky.sv[s], sky.sigs[s, b], sky.freq_id[s]
+        meas["prstd"] = np.clip(np.round(np.log2(np.maximum(sig_mp[s] / 0.01, 1.0))), 0, 15).astype("u1")
+        meas["cpstd"] = np.where(rotor[s], 3, 1).astype("u1")
         meas["lock"], meas["trk"] = self.lock[s, b], 0x07
         week, tow = divmod(tg, 604800.0)
         itow = int(round(tow * 1000))
@@ -175,11 +178,15 @@ class SimReceiver:
             out.append(ubx.frame(ubx.NAV_SAT, struct.pack("<IBB2s", itow, 1, len(sat), b"\x00\x00") + sat.tobytes()))
             sig = np.zeros(len(idx), ubx.SIG_REC)
             sig["gnss"], sig["sv"], sig["sig"], sig["freq"] = meas["gnss"], meas["sv"], meas["sig"], meas["freq"]
-            sig["prres"], sig["cno"], sig["qual"], sig["flags"] = np.round(10 * mp[s, b]), meas["cno"], 7, 0x69
+            sig["prres"], sig["cno"], sig["qual"] = np.round(10 * mp[s, b]), meas["cno"], 7
+            sig["flags"] = np.where(used[s], 0x0079, 0x0061)   # bit 3: prUsed, bit 4: crUsed
             out.append(ubx.frame(ubx.NAV_SIG, struct.pack("<IBB2s", itow, 0, len(sig), b"\x00\x00") + sig.tobytes()))
             d = int(round(pdop * 100))
             out.append(ubx.frame(ubx.NAV_DOP, struct.pack("<I7H", itow, int(d * 1.15), d, int(d * 0.55), int(d * 0.8), int(d * 0.6), int(d * 0.45), int(d * 0.4))))
             out.append(ubx.frame(ubx.NAV_CLOCK, struct.pack("<IiiII", itow, 123456, 78, 30, 500)))
+            out.append(ubx.frame(ubx.NAV_STATUS, struct.pack("<IBBBBII", itow, 3, 0x01, 0, 0x08, 12000, int((k * dts + 15) * 1000))))
+            cn, ce, cd = (hacc ** 2) * 0.52, (hacc ** 2) * 0.48, vacc ** 2
+            out.append(ubx.frame(ubx.NAV_COV, struct.pack("<IBBB9s6f6f", itow, 0, 1, 1, b"\x00" * 9, cn, 0.0, 0.0, ce, 0.0, cd, 0.001, 0.0, 0.0, 0.001, 0.0, 0.002)))
             rf = b"".join(struct.pack("<BBBBI4sHHBbBbB3s", blk, 1, 2, 1, 0, b"\x00" * 4, 90 + blk, 5200 - 300 * blk,
                                       int(np.clip(round(11 + 2 * rng.standard_normal()), 0, 255)), 3, 150, -2, 148, b"\x00" * 3)
                           for blk in (0, 1))
@@ -195,6 +202,9 @@ class SimReceiver:
                 shape = 42 - 26 / (1 + np.exp(-(np.abs(fo) - bw) / 4)) + 0.5 * rng.standard_normal(256)
                 blocks += np.clip(np.round(shape / 0.25), 0, 255).astype("u1").tobytes() + struct.pack("<IIIB3s", 128000000, 500000, centre, 50, b"\x00" * 3)
             out.append(ubx.frame(ubx.MON_SPAN, struct.pack("<BB2s", 0, 2, b"\x00\x00") + blocks))
+            cpu = int(np.clip(round(34 + 3 * rng.standard_normal()), 10, 95))
+            temp = int(np.clip(round(42 + 1 * rng.standard_normal()), -20, 85))
+            out.append(ubx.frame(ubx.MON_SYS, struct.pack("<8BIHHHb5s", 1, 1, cpu, max(cpu, 42), 28, 32, 18, 24, int(k * dts + 15), 0, 0, 0, temp, b"\x00" * 5)))
         return b"".join(out)
 
 
