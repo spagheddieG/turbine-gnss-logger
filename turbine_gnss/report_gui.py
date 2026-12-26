@@ -52,18 +52,59 @@ def generate(paths, out_dir, formats, progress=print, window=None, base_window=N
 
 def collect_span(path):
     """First and last fully resolved GPS time in a .ubx file, or None if the receiver never had the time."""
+    import struct
     from . import ubx
     from .headless import gps_utc
+
+    def pvt_times(buf):
+        out = []
+        for k, pl in ubx.iter_frames(buf):
+            if k == ubx.NAV_PVT:
+                try:
+                    t = gps_utc(ubx.decode_pvt(pl))
+                except (struct.error, IndexError, ValueError):
+                    continue
+                if t:
+                    out.append(t)
+        return out
+
+    size = os.path.getsize(path)
+    if size == 0:
+        return None
+    chunk, overlap = 262144, 1024
     with open(path, "rb") as f:
-        data = f.read()
-    ts = [t for k, pl in ubx.iter_frames(data) if k == ubx.NAV_PVT for t in [gps_utc(ubx.decode_pvt(pl))] if t]
-    return (ts[0], ts[-1]) if ts else None
+        if size <= 2 * chunk:
+            ts = pvt_times(f.read())
+            return (ts[0], ts[-1]) if ts else None
+        first = None
+        pos = 0
+        while pos < size:
+            f.seek(pos)
+            ts = pvt_times(f.read(chunk + overlap))
+            if ts:
+                first = ts[0]
+                break
+            pos += chunk
+        if first is None:
+            return None
+        last = first
+        end = size
+        while end > 0:
+            start = max(0, end - chunk)
+            f.seek(start)
+            ts = pvt_times(f.read(min(size - start, chunk + overlap)))
+            if ts:
+                last = ts[-1]
+                break
+            end = start
+        return (first, last)
 
 
-def batch(folder, out_root=None, formats=("docx", "pdf", "html"), progress=print):
+def batch(folder, out_root=None, formats=("docx", "pdf", "html"), progress=print, min_overlap_s=60.0):
     """A report for every collect under `folder`: a comparison report for each footprint and reference
-    collect that overlap in time, a single-receiver report for every collect left over. Reports that are
-    newer than their data are kept, so re-running after the next data pull only makes what changed.
+    collect that overlap in time by at least `min_overlap_s`, a single-receiver report for every collect
+    left over. Reports that are newer than their data and this code (and contain all requested formats) are kept, so
+    re-running after the next data pull only makes what changed.
     Returns {report folder: "written" | "up to date" | "failed: <why>"}."""
     from . import report
     out_root = out_root or os.path.join(folder, "reports")
@@ -76,17 +117,29 @@ def batch(folder, out_root=None, formats=("docx", "pdf", "html"), progress=print
     for name, p in sorted(files.items()):
         progress(f"Scanning {name}")
         spans[p] = collect_span(p)
-    role = lambda p: next((r for r in ("footprint", "reference") if r in os.path.basename(p)), None)
+    role = lambda p: next((r for r in ("footprint", "reference") if r in os.path.basename(p).lower()), None)
     stem = lambda p: os.path.splitext(os.path.basename(p))[0]
     fps = [p for p in spans if role(p) == "footprint"]
     rfs = [p for p in spans if role(p) == "reference"]
     jobs = [(f, r) for f in fps for r in rfs
-            if spans[f] and spans[r] and spans[f][0] < spans[r][1] and spans[r][0] < spans[f][1]]
+            if spans[f] and spans[r] and (min(spans[f][1], spans[r][1]) - max(spans[f][0], spans[r][0])).total_seconds() >= min_overlap_s]
     results, paired = {}, set()
+    code = glob.glob(os.path.join(os.path.dirname(os.path.abspath(__file__)), "*.py"))
+
+    def up_to_date(inputs, out):
+        newest_in = max(os.path.getmtime(i) for i in (*inputs, *code))
+        metrics_path = os.path.join(out, "metrics.json")
+        if not os.path.exists(metrics_path) or os.path.getmtime(metrics_path) <= newest_in:
+            return False
+        prefix = "turbine_gnss_report_" if len(inputs) == 2 else "gnss_single_report_"
+        for fmt in formats:
+            hits = glob.glob(os.path.join(out, f"{prefix}*.{fmt}"))
+            if not hits or max(os.path.getmtime(h) for h in hits) <= newest_in:
+                return False
+        return True
 
     def make(inputs, out):
-        if os.path.exists(os.path.join(out, "metrics.json")) and \
-                os.path.getmtime(os.path.join(out, "metrics.json")) > max(os.path.getmtime(i) for i in inputs):
+        if up_to_date(inputs, out):
             results[out] = "up to date"
             return True
         progress(f"Report: {os.path.basename(out)}")
@@ -265,8 +318,12 @@ def main(argv=None):
     ap.add_argument("--baseline-window", nargs=2, type=utc_time, metavar=("START", "END"), dest="base_window",
                     help="UTC times of the co-located baseline; the baseline files may be the same files as the main session")
     a = ap.parse_args(argv)
+    formats = [f.strip().lower() for f in a.formats.split(",") if f.strip()]
+    bad_fmt = [f for f in formats if f not in ("html", "docx", "pdf")]
+    if not formats or bad_fmt:
+        ap.error(f"invalid --formats {a.formats!r}: choose from html, docx, pdf")
     if a.all_folder:
-        res = batch(a.all_folder, a.out, a.formats.split(","))
+        res = batch(a.all_folder, a.out, formats)
         for out, state in res.items():
             print(f"{state}: {out}")
         return
@@ -277,9 +334,11 @@ def main(argv=None):
     main_file = paths.get("footprint") or paths.get("reference")
     if not main_file:
         ap.error("need at least one main-session file (use --folder, --footprint or --reference)")
+    if bool(paths.get("base_fp")) != bool(paths.get("base_rf")):
+        ap.error("the baseline needs both --baseline-footprint and --baseline-reference, or neither")
     out = a.out or default_out(main_file)
     try:
-        written = generate(paths, out, a.formats.split(","), window=a.window, base_window=a.base_window)
+        written = generate(paths, out, formats, window=a.window, base_window=a.base_window)
     except ValueError as e:   # bad or non-overlapping inputs: say what, without a traceback
         ap.exit(2, f"error: {e}\n")
     for f, p in written.items():

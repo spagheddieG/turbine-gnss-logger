@@ -31,25 +31,18 @@ KEYS = {
     "CFG_SIGNAL_GLO_L1_ENA": 0x10310018,
     "CFG_SIGNAL_GLO_L2_ENA": 0x1031001A,
     "CFG_MSGOUT_UBX_NAV_PVT_USB": 0x20910009,
-    "CFG_MSGOUT_UBX_NAV_PVT_UART1": 0x20910007,
+    "CFG_MSGOUT_UBX_NAV_STATUS_USB": 0x2091001D,
     "CFG_MSGOUT_UBX_NAV_SAT_USB": 0x20910018,
-    "CFG_MSGOUT_UBX_NAV_SAT_UART1": 0x20910016,
+    "CFG_MSGOUT_UBX_NAV_COV_USB": 0x20910086,
     "CFG_MSGOUT_UBX_NAV_SIG_USB": 0x20910348,
-    "CFG_MSGOUT_UBX_NAV_SIG_UART1": 0x20910346,
     "CFG_MSGOUT_UBX_NAV_DOP_USB": 0x2091003B,
-    "CFG_MSGOUT_UBX_NAV_DOP_UART1": 0x20910039,
     "CFG_MSGOUT_UBX_NAV_CLOCK_USB": 0x20910068,
-    "CFG_MSGOUT_UBX_NAV_CLOCK_UART1": 0x20910066,
     "CFG_MSGOUT_UBX_RXM_RAWX_USB": 0x209102A7,
-    "CFG_MSGOUT_UBX_RXM_RAWX_UART1": 0x209102A5,
     "CFG_MSGOUT_UBX_RXM_SFRBX_USB": 0x20910234,
-    "CFG_MSGOUT_UBX_RXM_SFRBX_UART1": 0x20910232,
     "CFG_MSGOUT_UBX_MON_RF_USB": 0x2091035C,
-    "CFG_MSGOUT_UBX_MON_RF_UART1": 0x2091035A,
     "CFG_MSGOUT_UBX_MON_SPAN_USB": 0x2091038E,
-    "CFG_MSGOUT_UBX_MON_SPAN_UART1": 0x2091038C,
     "CFG_MSGOUT_UBX_MON_COMMS_USB": 0x20910352,
-    "CFG_MSGOUT_UBX_MON_COMMS_UART1": 0x20910350,
+    "CFG_MSGOUT_UBX_MON_SYS_USB": 0x209106A0,
 }
 NAME_OF = {v: k for k, v in KEYS.items()}
 _SIZE = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8}
@@ -60,8 +53,8 @@ def key_size(key):
     return _SIZE[(key >> 28) & 0x7]
 
 
-def plan_items(rate_hz=5, span=True):
-    """Signal, rate and message settings from the test plan.
+def plan_items(rate_hz=5, span=True, sys_mon=True):
+    """Signal, rate and message settings from the test plan (USB only; UART1 outputs disabled).
     NAV/RXM message rates count navigation epochs; MON message rates count seconds (seen on a real F9P)."""
     per_second = rate_hz
     items = [
@@ -73,27 +66,33 @@ def plan_items(rate_hz=5, span=True):
         ("CFG_SIGNAL_BDS_ENA", 1), ("CFG_SIGNAL_BDS_B1_ENA", 1), ("CFG_SIGNAL_BDS_B2_ENA", 1),
         ("CFG_SIGNAL_GLO_ENA", 1), ("CFG_SIGNAL_GLO_L1_ENA", 1), ("CFG_SIGNAL_GLO_L2_ENA", 1),
         ("CFG_SIGNAL_SBAS_ENA", 0),
+        ("CFG_USBOUTPROT_UBX", 1), ("CFG_USBOUTPROT_NMEA", 0), ("CFG_USBOUTPROT_RTCM3X", 0),
+        ("CFG_UART1OUTPROT_UBX", 0), ("CFG_UART1OUTPROT_NMEA", 0), ("CFG_UART1OUTPROT_RTCM3X", 0),
+        ("CFG_MSGOUT_UBX_RXM_RAWX_USB", 1),
+        ("CFG_MSGOUT_UBX_NAV_PVT_USB", 1),
+        ("CFG_MSGOUT_UBX_RXM_SFRBX_USB", 1),
+        ("CFG_MSGOUT_UBX_NAV_SIG_USB", per_second),
+        ("CFG_MSGOUT_UBX_NAV_SAT_USB", per_second),
+        ("CFG_MSGOUT_UBX_NAV_DOP_USB", per_second),
+        ("CFG_MSGOUT_UBX_NAV_CLOCK_USB", per_second),
+        ("CFG_MSGOUT_UBX_NAV_STATUS_USB", per_second),
+        ("CFG_MSGOUT_UBX_NAV_COV_USB", per_second),
+        ("CFG_MSGOUT_UBX_MON_RF_USB", 1),
+        ("CFG_MSGOUT_UBX_MON_COMMS_USB", 1),
     ]
-    for port in ("USB", "UART1"):
-        items += [
-            (f"CFG_{port}OUTPROT_UBX", 1), (f"CFG_{port}OUTPROT_NMEA", 0), (f"CFG_{port}OUTPROT_RTCM3X", 0),
-            (f"CFG_MSGOUT_UBX_RXM_RAWX_{port}", 1),
-            (f"CFG_MSGOUT_UBX_NAV_PVT_{port}", 1),
-            (f"CFG_MSGOUT_UBX_RXM_SFRBX_{port}", 1),
-            (f"CFG_MSGOUT_UBX_NAV_SIG_{port}", per_second),
-            (f"CFG_MSGOUT_UBX_NAV_SAT_{port}", per_second),
-            (f"CFG_MSGOUT_UBX_NAV_DOP_{port}", per_second),
-            (f"CFG_MSGOUT_UBX_NAV_CLOCK_{port}", per_second),
-            (f"CFG_MSGOUT_UBX_MON_RF_{port}", 1),
-            (f"CFG_MSGOUT_UBX_MON_COMMS_{port}", 1),
-        ]
     if span:
         items += span_items()
+    if sys_mon:
+        items += sys_items()
     return items
 
 
 def span_items():
-    return [(f"CFG_MSGOUT_UBX_MON_SPAN_{port}", 10) for port in ("USB", "UART1")]
+    return [("CFG_MSGOUT_UBX_MON_SPAN_USB", 10)]
+
+
+def sys_items():
+    return [("CFG_MSGOUT_UBX_MON_SYS_USB", 10)]
 
 
 def valset(items, layers=LAYER_RAM):
@@ -127,4 +126,5 @@ def parse_valset(payload):
 
 def describe(rate_hz=5):
     return (f"GPS + Galileo + GLONASS + BeiDou on L1/L2, SBAS off, {rate_hz} Hz, portable dynamic model, "
-            f"UBX only; RAWX/PVT/SFRBX every epoch, SIG/SAT/DOP/CLOCK/MON-RF/MON-COMMS at 1 Hz, MON-SPAN every 10 s")
+            f"UBX only on USB; RAWX/PVT/SFRBX every epoch, SIG/SAT/DOP/CLOCK/STATUS/COV/MON-RF/MON-COMMS at 1 Hz, "
+            f"MON-SPAN/MON-SYS every 10 s")

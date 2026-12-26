@@ -68,10 +68,12 @@ def status_line(link):
         l2 = [v["L2"] for v in lv.cno.values() if "L2" in v]
         fix = {0: "no fix", 2: "2D", 3: "3D"}.get(p["fix"], str(p["fix"])) if p else "no PVT"
         nav = f"sats {p['numsv']:2d}  PDOP {p['pdop']:.2f}" if p else ""
-        cno = f"C/N0 {sum(l1) / len(l1):.1f}/{sum(l2) / len(l2):.1f}" if l1 and l2 else "C/N0 -"
+        l1_s = f"{sum(l1) / len(l1):.1f}" if l1 else "-"
+        l2_s = f"{sum(l2) / len(l2):.1f}" if l2 else "-"
+        cno = f"C/N0 {l1_s}/{l2_s}" if (l1 or l2) else "C/N0 -"
         bad = lv.gaps or lv.overruns or lv.tx_errors
         health = f"GAPS {lv.gaps} ({lv.missing} epochs lost)  overruns {lv.overruns}" if bad else "no gaps"
-        el = int(time.time() - link.log_start)
+        el = max(0, int(time.monotonic() - link.log_start)) if link.log_start is not None else 0
         return (f"{el // 3600:d}:{el % 3600 // 60:02d}:{el % 60:02d}  {fix}  {nav}  {cno}  "
                 f"epochs {lv.epochs}  {health}  {link.log_bytes / 1e6:.1f} MB")
 
@@ -127,11 +129,12 @@ def run(a):
         path = link.start_log(a.out, a.session, a.role, extra)
         say(f"Logging to {path}")
         say("Stop with Ctrl+C" + (f", or automatically after {a.duration:g} minutes" if a.duration else ""))
-        end = time.time() + a.duration * 60 if a.duration else None
-        next_status = time.time() + min(a.status_every, 5)
+        t_start = time.monotonic()
+        end = t_start + a.duration * 60 if a.duration else None
+        next_status = t_start + min(a.status_every, 5)
         while not stop["flag"]:
             time.sleep(0.2)
-            now = time.time()
+            now = time.monotonic()
             if link.error:
                 say(f"ERROR: {link.error}")
                 code = 4
@@ -140,7 +143,9 @@ def run(a):
                 say("ERROR: receiver link stopped")
                 code = 4
                 break
-            if now - link.live.last_rx > 10 and now - link.log_start > 10:
+            with link.lock:
+                last_rx = link.live.last_rx
+            if now - last_rx > 10 and now - t_start > 10:
                 say("ERROR: no data from the receiver for 10 seconds")
                 code = 4
                 break
@@ -172,7 +177,9 @@ class Led:
     and dark times are swapped. Steady is then "never on" in kernel terms (delay_on 0), which stays lit."""
     BLINK = {"wait": (1000, 1000), "ok": (1000, 0), "error": (100, 100)}   # (lit ms, dark ms); dark 0 = steady
 
-    def __init__(self, path="/sys/class/leds/ACT", inverted=True):
+    def __init__(self, path=None, inverted=True):
+        if path is None:
+            path = "/sys/class/leds/ACT" if os.path.isdir("/sys/class/leds/ACT") else "/sys/class/leds/led0"
         self.path, self.state, self.inverted = path, None, inverted
 
     def set(self, state):
@@ -208,11 +215,13 @@ def next_collect(root):
             n = int(f.read().strip()) + 1
     except (OSError, ValueError):
         n = 1
+    from .link import fsync_dir
     with open(path + ".tmp", "w") as f:
         f.write(f"{n}\n")
         f.flush()
         os.fsync(f.fileno())
     os.replace(path + ".tmp", path)
+    fsync_dir(path)
     return n
 
 
@@ -292,12 +301,13 @@ def field(a):
                 say(f"ERROR: {link.error or 'receiver link stopped'}")
                 code = 4
                 break
-            if time.time() - link.live.last_rx > 10 and now - t_start > 10:
+            with link.lock:
+                last_rx = link.live.last_rx
+                pvt = link.live.pvt
+            if now - last_rx > 10 and now - t_start > 10:
                 say("ERROR: no data from the receiver for 10 seconds")
                 code = 4
                 break
-            with link.lock:
-                pvt = link.live.pvt
             utc = gps_utc(pvt)
             if utc and not named:
                 start = utc - dt.timedelta(seconds=now - t_start)

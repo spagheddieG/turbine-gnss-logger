@@ -5,11 +5,12 @@ import html
 import json
 import math
 import os
+import re
 
 import numpy as np
 
 from . import __version__, analysis, figures
-from .geom import Turbine, llh_to_enu
+from .geom import Turbine, llh_to_enu, nearest_city
 
 # (label, metric keys, decimals)
 ROWS = [
@@ -19,8 +20,12 @@ ROWS = [
     ("Mean signals tracked, L2 band", ["ntrk_L2"], 2),
     ("Cycle slips per hour, L1 band", ["slips_L1"], 1),
     ("Cycle slips per hour, L2 band", ["slips_L2"], 1),
+    ("Losses of lock per hour, L1 / L2 (10 s to 10 min)", ["losses_L1", "losses_L2"], 1),
     ("Code multipath RMS, MP1 (m)", ["mp_L1"], 2),
     ("Code multipath RMS, MP2 (m)", ["mp_L2"], 2),
+    ("Code multipath, typical, MP1 / MP2 (m)", ["mptyp_L1", "mptyp_L2"], 2),
+    ("Pseudorange residual RMS, L1 / L2 (m, NAV-SIG)", ["prres_L1", "prres_L2"], 2),
+    ("Tracked signals used in fix, L1 / L2 (%)", ["sig_used_L1", "sig_used_L2"], 1),
     ("Mean satellites used", ["nused"], 2),
     ("Mean PDOP", ["pdop"], 2),
     ("3D fix availability (%)", ["fix"], 1),
@@ -28,9 +33,19 @@ ROWS = [
     ("Vertical error: mean / RMS / 95% (m)", ["v_mean", "v_rms", "v_95"], 2),
     ("Horizontal velocity error RMS (m/s)", ["vel_rms"], 3),
     ("Mean reported hAcc / vAcc (m)", ["hacc", "vacc"], 2),
+    ("Mean reported E / N / U σ (m, NAV-COV)", ["cov_e", "cov_n", "cov_u"], 2),
     ("Jamming indicator, mean / max", ["jam_mean", "jam_max"], 1),
+    ("Receiver CPU mean / peak (%, MON-SYS)", ["cpu_mean", "cpu_max"], 0),
+    ("Receiver temperature mean / max (°C)", ["temp_mean", "temp_max"], 1),
 ]
-BASELINE_ROWS = [r for r in ROWS if r[1][0] in ("cno_L1", "cno_L2", "slips_L1", "slips_L2", "mp_L1", "mp_L2", "nused")] + [
+SPOOF_LABEL = {0: "unknown / off", 1: "no spoofing", 2: "spoofing indicated", 3: "multiple spoofing"}
+
+
+def _spoof_str(v):
+    if v is None or (isinstance(v, float) and math.isnan(v)):
+        return "not logged"
+    return SPOOF_LABEL.get(int(v), str(int(v)))
+BASELINE_ROWS = [r for r in ROWS if r[1][0] in ("cno_L1", "cno_L2", "slips_L1", "slips_L2", "losses_L1", "mp_L1", "mp_L2", "mptyp_L1", "nused")] + [
     ("Horizontal error RMS (m)", ["h_rms"], 2), ("Vertical error RMS (m)", ["v_rms"], 2), ("Horizontal velocity error RMS (m/s)", ["vel_rms"], 3)]
 
 
@@ -67,8 +82,17 @@ def _const_rows(ds, arr):
 def _inventory(full, t0, t1):
     """Message counts over the whole file against the configured rates: (logging run in seconds, table rows)."""
     meta = full.meta
-    dur = (dt.datetime.fromisoformat(meta["stop_utc"]) - dt.datetime.fromisoformat(meta["start_utc"])).total_seconds() \
-        if meta.get("start_utc") and meta.get("stop_utc") else (t1 - t0) / 1000
+    dur = 0.0
+    if meta.get("start_utc") and meta.get("stop_utc"):
+        try:
+            dur = (dt.datetime.fromisoformat(meta["stop_utc"]) - dt.datetime.fromisoformat(meta["start_utc"])).total_seconds()
+        except ValueError:
+            dur = 0.0
+    if dur <= 0:
+        # clock times are unreliable until the first signal (1980, or days out), so those epochs are counted, not timed
+        raw, pvt = full.raw["tk"], full.pvt["tk"]
+        lo, hi = (int(raw.min()), max(int(raw.max()), int(pvt.max(initial=0)))) if len(raw) else (t0, t1)
+        dur = (hi - lo + int((pvt < lo).sum()) * full.dt_ms) / 1000
     rows = []
     for name, n in sorted(full.msg_counts.items(), key=lambda kv: -kv[1]):
         exp = MSG_RATE.get(name)
@@ -76,6 +100,50 @@ def _inventory(full, t0, t1):
         rows.append((name, f"{n:,}", f"{n / dur:.2f}" if dur > 0 else "n/a", "event driven" if exp is None else f"{exp:g}",
                      "" if exp is None or dur <= 0 else ("ok" if n >= 0.95 * exp * dur else "LOW")))
     return dur, rows
+
+
+def _place(ds):
+    """(coordinates, nearest city) of the antenna: the median of the valid fixes."""
+    good = analysis.valid_fix(ds.pvt["fix"], ds.pvt["flags"])
+    if not good.any():
+        return "no valid fix", "no valid fix"
+    lat, lon = float(np.median(ds.pvt["lat"][good])), float(np.median(ds.pvt["lon"][good]))
+    return f"{lat:.5f}, {lon:.5f}", nearest_city(lat, lon)
+
+
+def _notes(ds, who=""):
+    """Plain notes on things in one receiver's data that change how its numbers read."""
+    out = []
+    mv = analysis.movement(ds)
+    if mv:
+        fix = (f" The longest stretch in one place is {ds.utc(mv['start']):%Y-%m-%dT%H:%M:%S} to {ds.utc(mv['stop']):%Y-%m-%dT%H:%M:%S} UTC; "
+               "rerun with those times after --window for static results.") if mv["start"] else ""
+        out.append(("note", f"The {who}position moved up to {mv['max_m']:.0f} m from its median during this window: either the antenna was moved or reception was poor. "
+                            f"The position, multipath and slip figures include that.{fix}"))
+    for (g, s), n in ds.code_only.items():
+        out.append(("note", f"{figures.CONST[g][0] if g in figures.CONST else 'Constellation ' + str(g)} signal type {s} is left out: the {who}receiver never "
+                            f"had a valid carrier phase on it ({n:,} observations in the file)."))
+    return out
+
+
+DIR_HEAD = ["Direction", "L1 C/N0 (dB-Hz)", "L1 cycle slips", "L2 C/N0 (dB-Hz)", "L2 cycle slips"]
+DIR_NOTE = ("Signals 5 to 20 degrees above the horizon, by the direction of the satellite. A side that is much weaker, or has far more "
+            "slips, than the others points to something there (an obstruction, a tilted antenna or interference); the table cannot say which.")
+
+
+def _direction_rows(ds, arr):
+    """Low-elevation C/N0 and slips per compass quadrant and band."""
+    raw = ds.raw
+    quad = ((np.nan_to_num(raw["az"]) + 45) % 360) // 90
+    low = arr["sky"] & (raw["el"] >= analysis.MIN_EL) & (raw["el"] < 20)
+    rows = []
+    for q, name in enumerate(("North", "East", "South", "West")):
+        row = [name]
+        for band in (0, 1):
+            sel = low & (quad == q) & (raw["band"] == band)
+            row += [_num(float(raw["cno"][sel].mean()), 1), f"{int(arr['slip'][sel].sum()):,}"] if sel.any() else ["n/a", "n/a"]
+        rows.append(tuple(row))
+    return rows
 
 
 def _hm(t):
@@ -104,10 +172,12 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
     if geom is None and all(st.get(k) not in (None, "") for k in ("tower_lat", "tower_lon", "hub_height_m", "rotor_diameter_m")):
         # distance and bearing from the turbine's published coordinates and the antenna's own position
         good = analysis.valid_fix(fp.pvt["fix"], fp.pvt["flags"])
-        ant = tuple(sf["reference_llh"]) if sf.get("reference_llh") else (float(fp.pvt["lat"][good].mean()), float(fp.pvt["lon"][good].mean()), float(fp.pvt["h"][good].mean()))
-        e, n, _ = llh_to_enu(float(st["tower_lat"]), float(st["tower_lon"]), ant[2], ant)
-        sf["distance_to_tower_m"], sf["bearing_to_tower_deg"] = round(float(np.hypot(e, n)), 1), round(float(np.degrees(np.arctan2(e, n)) % 360), 1)
-        geom = "coordinates"
+        ant = tuple(sf["reference_llh"]) if sf.get("reference_llh") else (
+            (float(fp.pvt["lat"][good].mean()), float(fp.pvt["lon"][good].mean()), float(fp.pvt["h"][good].mean())) if good.any() else None)
+        if ant is not None:
+            e, n, _ = llh_to_enu(float(st["tower_lat"]), float(st["tower_lon"]), ant[2], ant)
+            sf["distance_to_tower_m"], sf["bearing_to_tower_deg"] = round(float(np.hypot(e, n)), 1), round(float(np.degrees(np.arctan2(e, n)) % 360), 1)
+            geom = "coordinates"
     turbine = Turbine.from_site(dict(turbine=st, footprint=sf))
     if turbine is None:
         geom = None
@@ -124,6 +194,7 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
     aff = analysis.affected_fn(search) if turbine is None and search["detected"] else None
     mf, af = analysis.metrics(fpt, turbine, ref_f, aff)
     mr, ar = analysis.metrics(rft, turbine, ref_r, aff)
+    pair = analysis.pair_metrics(fpt, rft, af, ar)
     d = _diff(mf, mr)
     integ_f, integ_r = analysis.integrity(fp, t0, t1), analysis.integrity(rf, t0, t1)
 
@@ -132,12 +203,15 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
         progress("Reading baseline files")
         ba, bb = analysis.load_ubx(base_fp), analysis.load_ubx(base_rf)
         b0, b1 = ba.clamp(*analysis.common_window(ba, bb), base_window, "baseline")
-        ma, _ = analysis.metrics(ba.trim(b0, b1), None, None)
-        mb, _ = analysis.metrics(bb.trim(b0, b1), None, None)
-        bsearch = analysis.blade_search(ba.trim(b0, b1), bb.trim(b0, b1))
-        base = dict(search=bsearch, a=ma, b=mb, diff={k: abs(v) for k, v in _diff(ma, mb).items()}, minutes=(b1 - b0) / 60000,
+        bat, bbt = ba.trim(b0, b1), bb.trim(b0, b1)
+        ma, baf = analysis.metrics(bat, None, None)
+        mb, bar = analysis.metrics(bbt, None, None)
+        bpair = analysis.pair_metrics(bat, bbt, baf, bar)
+        bsearch = analysis.blade_search(bat, bbt)
+        base = dict(search=bsearch, a=ma, b=mb, pair=bpair, diff={k: abs(v) for k, v in _diff(ma, mb).items()}, minutes=(b1 - b0) / 60000,
                     start=ba.utc(b0), stop=ba.utc(b1), names=(ba.meta.get("receiver_id") or ba.name, bb.meta.get("receiver_id") or bb.name))
     bd = base["diff"] if base else {}
+    bp = base["pair"] if base else {}
 
     log = fp.fieldlog or site.get("field_log") or []
     fbp = analysis.fieldlog_blade_freq(log)
@@ -164,9 +238,11 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
     hours = (t1 - t0) / 3.6e6
     title = test.get("title") or "Wind Turbine GNSS Field Test Report"
     B.append(("title", title))
-    B.append(("meta", f"Test date {start:%d %B %Y} · generated {dt.datetime.now(dt.timezone.utc):%Y-%m-%d %H:%M} UTC by turbine_gnss {__version__}"))
+    B.append(("meta", f"Test date {start:%A %d %B %Y} · generated {dt.datetime.now(dt.timezone.utc):%Y-%m-%d %H:%M} UTC by turbine_gnss {__version__}"))
     if simulated:
         B.append(("warn", "SIMULATED DATA. At least one input file came from the simulator. Every number and figure in this report is fictitious."))
+    if fp.rate_hz != rf.rate_hz:
+        B.append(("warn", f"Different logging rates: footprint logged at {fp.rate_hz:g} Hz and reference at {rf.rate_hz:g} Hz."))
     B.append(("note", "This report presents the data as evidence: each receiver on its own (Parts 2 and 3), then footprint minus reference (Part 4). "
                       "Text is generated from the data by fixed rules and states measurements, not conclusions. Sections marked [Engineer] are for a person's judgement."))
     B.append(("toc",))
@@ -180,11 +256,13 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
     tw = lambda m, k, default="not recorded": str(m.get(k)) if m.get(k) not in (None, "") else default
     unit = lambda m, k, u, default="not recorded": f"{m[k]} {u}" if m.get(k) not in (None, "") else default
     vs_base = lambda k, dec: (f"baseline difference {_num(bd.get(k), dec)}" if base else "no baseline run")
-    rx_f, rx_r = tw(fp.meta, "receiver_id", fp.name), tw(rf.meta, "receiver_id", rf.name)
+    rx_f = tw(fp.meta, "receiver_id", fp.uid or fp.name)
+    rx_r = tw(rf.meta, "receiver_id", rf.uid or rf.name)
 
     B.append(("h1", "Part 1. Test overview"))
     B.append(("h2", "1.1 Summary of the data"))
-    B.append(("p", f"Two receivers logged {hours * 60:.0f} minutes of concurrent data from {_hm(start)} to {_hm(stop)} UTC at {fp.rate_hz:g} Hz: "
+    rate_desc = f"{fp.rate_hz:g} Hz" if fp.rate_hz == rf.rate_hz else f"{fp.rate_hz:g} Hz (footprint) and {rf.rate_hz:g} Hz (reference)"
+    B.append(("p", f"Two receivers logged {hours * 60:.0f} minutes of concurrent data from {_hm(start)} to {_hm(stop)} UTC at {rate_desc}: "
                    f"receiver {rx_f} as the footprint unit and receiver {rx_r} as the reference unit. "
                    + (f"The footprint antenna was {sf['distance_to_tower_m']:g} m from the tower on a bearing of {sf['bearing_to_tower_deg']:g} degrees to it"
                       + (", computed from the turbine coordinates in the site file." if geom == "coordinates" else ".") if turbine else
@@ -193,6 +271,8 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
     B.append(("table", ["Quantity", "Footprint", "Reference", "Footprint minus reference"], [
         ("Epochs logged / expected", f"{integ_f['logged']:,} / {integ_f['expected']:,}", f"{integ_r['logged']:,} / {integ_r['expected']:,}", ""),
         ("Mean C/N0, L1 / L2 (dB-Hz)", _cells(mf, ["cno_L1", "cno_L2"], 1), _cells(mr, ["cno_L1", "cno_L2"], 1), _cells(d, ["cno_L1", "cno_L2"], 1, True)),
+        ("Matched ΔC/N0 mean, L1 / L2 (dB)", "", "", _cells(pair, ["mcno_mean_L1", "mcno_mean_L2"], 2, True)),
+        ("Tracking availability vs. ref, L1 / L2 (%)", _cells(pair, ["avail_L1", "avail_L2"], 1), "100.0 / 100.0", ""),
         ("Signals tracked per epoch, L1 / L2", _cells(mf, ["ntrk_L1", "ntrk_L2"], 1), _cells(mr, ["ntrk_L1", "ntrk_L2"], 1), _cells(d, ["ntrk_L1", "ntrk_L2"], 1, True)),
         ("Cycle slips, L1 / L2 (count)", f"{mf['slipcount_L1']} / {mf['slipcount_L2']}", f"{mr['slipcount_L1']} / {mr['slipcount_L2']}",
          f"{mf['slipcount_L1'] - mr['slipcount_L1']:+d} / {mf['slipcount_L2'] - mr['slipcount_L2']:+d}"),
@@ -207,7 +287,11 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
 
     B.append(("h2", "1.2 Test record"))
     rec = [
-        ("Test date", f"{start:%d %B %Y}"),
+        ("Test date (UTC)", f"{start:%A %d %B %Y}"),
+        ("Footprint location (latitude, longitude)", _place(fpt)[0]),
+        ("Footprint nearest city", _place(fpt)[1]),
+        ("Reference location (latitude, longitude)", _place(rft)[0]),
+        ("Reference nearest city", _place(rft)[1]),
         ("Personnel", tw(test, "personnel")),
         ("Turbine manufacturer and model", tw(st, "model")),
         ("Hub height / rotor diameter", f"{unit(st, 'hub_height_m', 'm')} / {unit(st, 'rotor_diameter_m', 'm')}"),
@@ -257,18 +341,22 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
     B.append(("table", ["Check", "Footprint", "Reference"], [
         ("Epochs expected / logged", f"{integ_f['expected']:,} / {integ_f['logged']:,}", f"{integ_r['expected']:,} / {integ_r['logged']:,}"),
         ("Epoch gaps", gaps(integ_f), gaps(integ_r)),
-        ("Receiver output overruns (MON-COMMS)", ov(integ_f), ov(integ_r)),
+        ("Receiver port overruns (MON-COMMS)", ov(integ_f), ov(integ_r)),
+        ("Spoofing detector peak (NAV-STATUS)", _spoof_str(mf["spoof_max"]), _spoof_str(mr["spoof_max"])),
+        ("Receiver CPU peak / max temp (MON-SYS)",
+         f"{_num(mf['cpu_max'], 0)}% / {_num(mf['temp_max'], 0)} °C" if not math.isnan(mf["cpu_max"]) else "not logged",
+         f"{_num(mr['cpu_max'], 0)}% / {_num(mr['temp_max'], 0)} °C" if not math.isnan(mr["cpu_max"]) else "not logged"),
         ("Whole recording (UTC)", f"{_hm(fp.utc(fp.raw['tk'].min()))} to {_hm(fp.utc(fp.raw['tk'].max()))}", f"{_hm(rf.utc(rf.raw['tk'].min()))} to {_hm(rf.utc(rf.raw['tk'].max()))}"),
         ("Common time window used (UTC)", f"{_hm(start)} to {_hm(stop)}", f"{_hm(start)} to {_hm(stop)}"),
     ]))
 
     B.append(("h2", "1.6 Co-located baseline"))
     if base:
-        B.append(("p", f"Both receivers ran side by side for {base['minutes']:.0f} minutes. The differences below are the measured noise floor between the two units: main-session differences in Part 4 are listed beside them. Position error here is measured about each receiver's own mean."))
+        B.append(("p", f"Both receivers ran side by side for {base['minutes']:.0f} minutes. The differences below show how far the two units differ in the same place; Part 4 lists them beside the main-session differences. They do not cover differences between the two sites (trees, buildings, terrain) or between times of day. Position error here is measured about each receiver's own mean."))
         B.append(("table", ["Metric", f"Receiver {base['names'][0]}", f"Receiver {base['names'][1]}", "Difference"],
                   [(lab, _cells(base["a"], keys, dec + 1 if dec < 3 else dec), _cells(base["b"], keys, dec + 1 if dec < 3 else dec), _cells(base["diff"], keys, dec + 1 if dec < 3 else dec)) for lab, keys, dec in BASELINE_ROWS]))
     else:
-        B.append(("p", "No baseline files were supplied. Without a co-located baseline there is no measured noise floor, so no difference in this report can be firmly attributed to the turbine."))
+        B.append(("p", "No baseline files were supplied. Without a co-located baseline differences between the two units cannot be separated from differences between the two sites."))
 
     # ---------- Parts 2 and 3: each receiver on its own ----------
     for part, letter, label, full, ds, arr, m in ((2, "F", "footprint", fp, fpt, af, mf), (3, "R", "reference", rf, rft, ar, mr)):
@@ -280,6 +368,9 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
             B.append(("note", "Position error is measured about the session's own mean position because no reference coordinates were supplied. It shows scatter only: a constant position bias would not appear."))
         B.append(("h2", f"{part}.2 Signals by constellation"))
         B.append(("table", CONST_HEAD, _const_rows(ds, arr)))
+        B.extend(_notes(ds, f"{label} "))
+        B.append(("p", DIR_NOTE))
+        B.append(("table", DIR_HEAD, _direction_rows(ds, arr)))
         B.append(("h2", f"{part}.3 Messages logged"))
         dur, inv = _inventory(full, t0, t1)
         B.append(("p", f"Every message in the file, over the whole logging run ({dur / 60:.1f} minutes). \"LOW\" marks a message logged at under 95% of its configured rate."))
@@ -298,10 +389,29 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
               [(lab, _cells(mf, keys, dec), _cells(mr, keys, dec), _cells(d, keys, dec, True), _cells(bd, keys, dec) if base else "not run") for lab, keys, dec in ROWS]))
     if mf["ref_is_mean"] or mr["ref_is_mean"]:
         B.append(("note", "Position error is measured about each session's own mean position because no reference coordinates were supplied. It shows scatter only: a constant position bias would not appear."))
+    B.append(("p", "Matched-satellite metrics below compare the same satellite over the same time bin at both sites. "
+                   "The C/N0 difference covers only signals both receivers tracked, so a signal lost completely at one site is not in it; "
+                   "tracking availability shows those losses. Read the two together:"))
+    B.append(("table", ["Matched metric (same satellite, same time)", "Main session", "Co-located baseline"], [
+        ("Matched L1 C/N0 diff: mean / median / 5th pct (dB)", _cells(pair, ["mcno_mean_L1", "mcno_med_L1", "mcno_p05_L1"], 2, True),
+         _cells(bp, ["mcno_mean_L1", "mcno_med_L1", "mcno_p05_L1"], 2, True) if base else "not run"),
+        ("Matched L2 C/N0 diff: mean / median / 5th pct (dB)", _cells(pair, ["mcno_mean_L2", "mcno_med_L2", "mcno_p05_L2"], 2, True),
+         _cells(bp, ["mcno_mean_L2", "mcno_med_L2", "mcno_p05_L2"], 2, True) if base else "not run"),
+        ("Tracking availability vs. reference, L1 / L2 (%)", _cells(pair, ["avail_L1", "avail_L2"], 1),
+         _cells(bp, ["avail_L1", "avail_L2"], 1) if base else "not run"),
+    ]))
     if has_rotor:
-        B.append(("p", f"For observations {zone} only ({100 * mf['rotor_fraction']:.0f}% of footprint observations), footprint against reference: mean L1 C/N0 {_num(mf['cno_rotor_L1'], 1)} against {_num(mr['cno_rotor_L1'], 1)} dB-Hz, "
-                       f"L2 {_num(mf['cno_rotor_L2'], 1)} against {_num(mr['cno_rotor_L2'], 1)} dB-Hz; MP1 RMS {_num(mf['mp_rotor_L1'], 2)} against {_num(mr['mp_rotor_L1'], 2)} m, "
-                       f"MP2 RMS {_num(mf['mp_rotor_L2'], 2)} against {_num(mr['mp_rotor_L2'], 2)} m; cycle slips {slip_rotor} against {mr['slipcount_rotor_L1'] + mr['slipcount_rotor_L2']}."))
+        B.append(("p", f"Split between observations {zone} ({100 * mf['rotor_fraction']:.0f}% of footprint observations) and the rest of the sky:"))
+        B.append(("table", ["Metric", zone.capitalize(), "Rest of sky"], [
+            ("Matched ΔC/N0 mean, L1 / L2 (dB)", _cells(pair, ["mcno_rotor_L1", "mcno_rotor_L2"], 2, True), _cells(pair, ["mcno_clear_L1", "mcno_clear_L2"], 2, True)),
+            ("Tracking availability vs. ref, L1 / L2 (%)", _cells(pair, ["avail_rotor_L1", "avail_rotor_L2"], 1), _cells(pair, ["avail_clear_L1", "avail_clear_L2"], 1)),
+            ("Footprint mean C/N0, L1 / L2 (dB-Hz)", _cells(mf, ["cno_rotor_L1", "cno_rotor_L2"], 1), _cells(mf, ["cno_clear_L1", "cno_clear_L2"], 1)),
+            ("Reference mean C/N0, L1 / L2 (dB-Hz)", _cells(mr, ["cno_rotor_L1", "cno_rotor_L2"], 1), _cells(mr, ["cno_clear_L1", "cno_clear_L2"], 1)),
+            ("Code multipath RMS MP1 / MP2, footprint (m)", _cells(mf, ["mp_rotor_L1", "mp_rotor_L2"], 2), _cells(mf, ["mp_clear_L1", "mp_clear_L2"], 2)),
+            ("Code multipath RMS MP1 / MP2, reference (m)", _cells(mr, ["mp_rotor_L1", "mp_rotor_L2"], 2), _cells(mr, ["mp_clear_L1", "mp_clear_L2"], 2)),
+            ("Cycle slips L1 / L2, footprint (count)", f"{mf['slipcount_rotor_L1']} / {mf['slipcount_rotor_L2']}", f"{mf['slipcount_clear_L1']} / {mf['slipcount_clear_L2']}"),
+            ("Cycle slips L1 / L2, reference (count)", f"{mr['slipcount_rotor_L1']} / {mr['slipcount_rotor_L2']}", f"{mr['slipcount_clear_L1']} / {mr['slipcount_clear_L2']}"),
+        ]))
         if not turbine:
             B.append(("note", "The modulated windows were selected because their signal strength dips, so lower C/N0 inside them is expected by construction. Cycle slips and multipath in those windows are independent of the selection."))
 
@@ -313,19 +423,24 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
             B.append(("img", path, f"Figure D{n[0]}. {cap}"))
 
     B.append(("h2", "4.2 Signal strength"))
-    fig(figs["sky"], "L1 C/N0 on the sky at both sites, and footprint minus reference for matching 30 second bins."
+    fig(figs["sky"], "L1 and L2 C/N0 on the sky at both sites, and footprint minus reference for matching 30 second bins."
         + (" The black outline is the rotor disc and tower as seen from the footprint antenna." if turbine else "")
         + (" Black rings mark two-minute windows flagged by the blade-rate search." if modulated else ""))
     fig(figs["elev"], "Mean C/N0 against elevation at both sites, per band." + (" The shaded span is the range of elevations the rotor covers." if turbine else ""))
     fig(figures.fig_x_cn0(fpt, rft, af, ar, figdir, stamp), "C/N0 difference for the same satellite over the same 30 seconds: its distribution, and how it varies with elevation and with time.")
-    fig(figures.fig_x_cn0_sats(fpt, rft, af, ar, figdir, stamp), "L1 C/N0 difference per satellite against time. A site effect shows as colour on particular satellites at particular times; a receiver or antenna offset shows as the same colour everywhere.")
-    B.append(("h2", "4.3 Tracking and cycle slips"))
+    fig(figures.fig_x_cn0_sats(fpt, rft, af, ar, figdir, stamp), "L1 and L2 C/N0 difference per satellite against time. A site effect shows as colour on particular satellites at particular times; a receiver or antenna offset shows as the same colour everywhere.")
+    fig(figures.fig_x_azimuth(fpt, rft, af, ar, turbine, figdir, stamp), "Matched C/N0 difference, tracking availability relative to reference, and cycle slips binned by azimuth."
+        + (" The shaded band marks the rotor's azimuth span." if turbine else ""))
+    B.append(("h2", "4.3 Tracking, cycle slips and multipath"))
     fig(figures.fig_x_tracking(fpt, rft, figdir, stamp), "Signals tracked per epoch at both sites, and the differences in signals tracked, satellites used and PDOP.")
-    fig(figs["slips"], f"Cycle slip locations on the sky. Footprint: {slip_total_f} slips" + (f", {slip_rotor} of them {zone}" if has_rotor else "") + f". Reference: {slip_total_r} slips.")
+    fig(figs["slips"], f"Cycle slip locations on the sky. Footprint: {slip_total_f} slips" + (f", {slip_rotor} of them {zone}" if has_rotor else "") + f". Reference: {slip_total_r} slips."
+        + (" Black rings mark two-minute windows flagged by the blade-rate search." if modulated else ""))
     fig(figures.fig_x_slips(fpt, rft, af, ar, figdir, stamp), "Cycle slips against time at both sites: running total per band, and slips per minute.")
+    fig(figures.fig_x_multipath(fpt, rft, af, ar, turbine, figdir, stamp), "Dual-frequency code multipath RMS (MP1, MP2) at both sites against elevation, azimuth and time.")
+    fig(figures.fig_x_signals(fpt, rft, af, ar, figdir, stamp), "Signal quality and solution usage: NAV-SIG pseudorange residual RMS, RXM-RAWX reported pseudorange stdev, and fraction of tracked signals used in the navigation solution.")
     B.append(("h2", "4.4 Navigation solution"))
     fig(figs["pos"], "Horizontal position error scatter at each site, and horizontal error against time. Axes are scaled to the bulk of the data; larger values run off the top.")
-    fig(figures.fig_x_position(fpt, rft, af, ar, figdir, stamp), "Footprint position error minus reference position error at matching seconds, the cumulative distribution of horizontal error at each site, and the accuracy each receiver reported. Errors common to both sites (satellite orbits and clocks, atmosphere) cancel in the difference.")
+    fig(figures.fig_x_position(fpt, rft, af, ar, figdir, stamp), "Footprint position error minus reference position error at matching seconds, the cumulative distributions of horizontal and vertical error at each site, and the accuracy each receiver reported. Errors common to both sites (satellite orbits and clocks, atmosphere) cancel in the difference.")
     fig(figs["sats"], "Satellites used and PDOP against time at both sites.")
     B.append(("h2", "4.5 RF environment"))
     if figs["rf"]:
@@ -337,16 +452,22 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
     B.append(("h2", "4.6 Evidence for each study question"))
     B.append(("table", ["Question", "Measured", "Where to look"], [
         ("1. Does the turbine block or weaken signals?",
-         f"Mean L1 C/N0 {_num(mf['cno_L1'], 1)} against {_num(mr['cno_L1'], 1)} dB-Hz ({_num(d.get('cno_L1'), 1, True)} dB; {vs_base('cno_L1', 1)})."
-         + (f" {zone.capitalize()}: {_num(mf['cno_rotor_L1'], 1)} against {_num(mr['cno_rotor_L1'], 1)} dB-Hz ({_num(-rot_drop, 1, True)} dB)." if has_rotor else ""),
-         "Figures D1 to D4; F1 to F3, R1 to R3"),
-        ("2. Does the rotor modulate the signals?", "Not assessed automatically. A rotor in the signal path shows as a periodic dip in one satellite's C/N0 that the reference does not share.",
-         "Figure D4; the C/N0 per satellite figures in Parts 2 and 3"),
+         f"Matched L1 C/N0 diff {_num(pair['mcno_mean_L1'], 2, True)} dB (5th pct {_num(pair['mcno_p05_L1'], 1, True)} dB"
+         + (f"; baseline {_num(bp['mcno_mean_L1'], 2, True)} dB)" if base else ")")
+         + f"; tracking availability vs. reference {_num(pair['avail_L1'], 1)}% (L1) / {_num(pair['avail_L2'], 1)}% (L2)."
+         + (f" {zone.capitalize()}: matched L1 ΔC/N0 {_num(pair['mcno_rotor_L1'], 2, True)} dB, availability {_num(pair['avail_rotor_L1'], 1)}%." if has_rotor else ""),
+         "Figures D1 to D5; F1 to F3, R1 to R3"),
+        ("2. Does the rotor modulate the signals?",
+         (f"No automated verdict (search counts are in metrics.json): {search['n_hit']} two-minute windows flagged near {search['f_med']:.2f} Hz "
+          f"(ringed on D1 and D7). Inspect individual satellites for periodic C/N0 dips absent at the reference.") if modulated else
+         "No automated verdict (blade-rate search flagged 0 windows; counts in metrics.json). A rotor in the signal path shows as a periodic dip in one satellite's C/N0 that the reference does not share.",
+         "Figures D1, D4, D7; the C/N0 per satellite figures in Parts 2 and 3"),
         ("3. Does the turbine increase cycle slips and multipath?",
          f"L1 cycle slips {mf['slipcount_L1']} against {mr['slipcount_L1']} ({mf['slips_L1']:.1f} against {mr['slips_L1']:.1f} per hour; {vs_base('slips_L1', 1)}). "
-         f"MP1 RMS {_num(mf['mp_L1'], 2)} against {_num(mr['mp_L1'], 2)} m ({vs_base('mp_L1', 2)})."
+         f"MP1 RMS {_num(mf['mp_L1'], 2)} against {_num(mr['mp_L1'], 2)} m ({vs_base('mp_L1', 2)}); "
+         f"NAV-SIG L1 pseudorange residual RMS {_num(mf['prres_L1'], 2)} against {_num(mr['prres_L1'], 2)} m."
          + (f" {slip_rotor} of the {slip_total_f} footprint slips fell in the {100 * mf['rotor_fraction']:.0f}% of observations {zone}." if has_rotor and slip_total_f else ""),
-         "Figures D5 to D7; the slip and multipath figures in Parts 2 and 3"),
+         "Section 4.3; the slip and multipath figures in Parts 2 and 3"),
         ("4. Does this change the navigation solution?",
          f"Horizontal RMS {_num(mf['h_rms'], 2)} against {_num(mr['h_rms'], 2)} m ({_num(d.get('h_rms'), 2, True)} m; {vs_base('h_rms', 2)}). "
          f"Vertical RMS {_num(mf['v_rms'], 2)} against {_num(mr['v_rms'], 2)} m ({_num(d.get('v_rms'), 2, True)} m; {vs_base('v_rms', 2)}). "
@@ -356,9 +477,9 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
 
     B.append(("h1", "Part 5. Engineer's assessment"))
     B.append(("h2", "5.1 Results by turbine state"))
-    B.append(("p", "[Engineer] Not produced automatically. If controlled turbine states were run (plan section 7), rerun this tool on each state's time window and compare the Part 4 tables."))
+    B.append(("p", "[Engineer] Not produced automatically. If controlled turbine states were run (plan section 7), rerun this tool on each state's time window and compare the Part 4 tables. Stopped, running and stopped again at the same antenna position is the strongest evidence of a turbine effect, because the site stays the same."))
     B.append(("h2", "5.2 Discussion"))
-    B.append(("p", "[Engineer] Interpret the evidence in section 4.6 for each question: which differences exceed the baseline noise floor, which effects matter for the customer's use, and anything in the field log (vehicles, weather, turbine behaviour) that could explain a result."))
+    B.append(("p", "[Engineer] Interpret the evidence in section 4.6 for each question: which differences exceed the baseline, whether the site itself (obstructions, terrain) could explain them, which effects matter for the customer's use, and anything in the field log (vehicles, weather, turbine behaviour) that could explain a result."))
     B.append(("h2", "5.3 Conclusions and recommendations"))
     B.append(("p", "[Engineer] State the conclusions for the customer and the recommended follow-up testing."))
     B.append(("h2", "5.4 Limits of this data"))
@@ -376,7 +497,7 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
     files = [("", f"Footprint file: {fp.name}"), ("", f"Reference file: {rf.name}")]
     if base:
         files += [("", f"Baseline files: {os.path.basename(base_fp)}; {os.path.basename(base_rf)}")]
-    files += [("", f"Analysis: turbine_gnss {__version__}; cycle slips counted as carrier lock-time resets; multipath from dual-frequency code-minus-carrier combinations with the mean removed per arc (arcs under 30 s dropped); observations below {analysis.MIN_EL:g} degrees elevation excluded; blade-rate search over two-minute windows of each satellite's L1 C/N0 (a line between 0.2 and 2 Hz more than 10 times the band median and 4 times the level around it, absent at the reference; at least three windows agreeing on the rate within 20%, at least half of them within 45 degrees of azimuth of one direction)."),
+    files += [("", f"Analysis: turbine_gnss {__version__}; cycle slips counted as losses of carrier lock lasting up to 10 s, longer ones (to 10 minutes) as losses of lock; typical multipath is 1.4826 times the median size, which a few outliers do not set; multipath from dual-frequency code-minus-carrier combinations with the mean removed per arc (arcs under 30 s dropped); observations below {analysis.MIN_EL:g} degrees elevation excluded; blade-rate search over two-minute windows of each satellite's L1 C/N0 (a line between 0.2 and 2 Hz more than 10 times the band median and 4 times the level around it, absent at the reference; at least three windows agreeing on the rate within 20%, at least half of them within 45 degrees of azimuth of one direction)."),
               ("", "Position, velocity and reported-accuracy figures, and the PDOP and hAcc/vAcc metrics, use only epochs the receiver flagged as a valid fix (gnssFixOK)."),
               ("", "Reference coordinates: " + ("supplied in the site file" if not (mf["ref_is_mean"] or mr["ref_is_mean"]) else "session mean position (scatter only)") + "."),
               ("", "[Engineer] Attach site photos, sky-view photos and the scanned field log sheets.")]
@@ -390,7 +511,8 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
             out[fmt] = fn(B, f"{stem}.{fmt}")
     # written last: the batch run takes this file to mean the report is complete
     with open(os.path.join(out_dir, "metrics.json"), "w") as f:
-        json.dump(dict(footprint=mf, reference=mr, difference=d, baseline_difference=bd, blade=dict(sat=blade["sat"], peak_hz=blade["peak"], ratio=blade["ratio"]) if blade else None,
+        json.dump(dict(footprint=mf, reference=mr, difference=d, pair=pair, baseline_difference=bd, baseline_pair=bp,
+                       blade=dict(sat=blade["sat"], peak_hz=blade["peak"], ratio=blade["ratio"]) if blade else None,
                        search={k: v for k, v in search.items() if k not in ("segments", "A", "B")}, baseline_search_hits=base["search"]["n_hit"] if base else None,
                        geometry=dict(source=geom, distance_m=sf.get("distance_to_tower_m"), bearing_deg=sf.get("bearing_to_tower_deg")),
                        window_utc=[start.isoformat(), stop.isoformat()]), f, indent=1, default=str)
@@ -400,7 +522,8 @@ def run(fp_path, rf_path, site=None, out_dir="report", base_fp=None, base_rf=Non
 
 # expected output per second for each message under the logger's configuration (None: event driven)
 MSG_RATE = {"RXM-RAWX": "rate", "NAV-PVT": "rate", "NAV-SAT": 1, "NAV-SIG": 1, "NAV-DOP": 1, "NAV-CLOCK": 1,
-            "MON-RF": 1, "MON-COMMS": 1, "MON-SPAN": 0.1, "RXM-SFRBX": None, "MON-VER": None}
+            "NAV-STATUS": 1, "NAV-COV": 1, "MON-RF": 1, "MON-COMMS": 1, "MON-SPAN": 0.1, "MON-SYS": 0.1,
+            "RXM-SFRBX": None, "MON-VER": None, "SEC-UNIQID": None}
 
 
 def run_single(path, site=None, out_dir="report", formats=("html", "docx", "pdf"), progress=print, window=None):
@@ -414,7 +537,8 @@ def run_single(path, site=None, out_dir="report", formats=("html", "docx", "pdf"
     t0, t1 = full.clamp(int(full.raw["tk"].min()), int(full.raw["tk"].max()), window)
     ds = full.trim(t0, t1)   # records stamped before the receiver knew the time fall outside this window
     progress("Computing metrics")
-    st = dict(site.get("site", {}) or site.get("footprint", {}) or site.get("reference", {}))
+    role = ds.meta.get("role")
+    st = dict(site.get(role) or site.get("site") or {}) if role else dict(site.get("site") or site.get("footprint") or site.get("reference") or {})
     m, arr = analysis.metrics(ds, None, tuple(st["reference_llh"]) if st.get("reference_llh") else None)
     integ = analysis.integrity(full, t0, t1)
     stamp = "SIMULATED DATA" if ds.meta.get("simulated") else ""
@@ -427,9 +551,9 @@ def run_single(path, site=None, out_dir="report", formats=("html", "docx", "pdf"
     tw = lambda d, k, default="not recorded": str(d.get(k)) if d.get(k) not in (None, "") else default
     start, stop = ds.utc(t0), ds.utc(t1)
     minutes = (t1 - t0) / 60000
-    rx = tw(ds.meta, "receiver_id", ds.name)
+    rx = tw(ds.meta, "receiver_id", ds.uid or ds.name)
     B = [("title", test.get("title") or "GNSS Receiver Data Report: single receiver")]
-    B.append(("meta", f"Data date {start:%d %B %Y} · generated {dt.datetime.now(dt.timezone.utc):%Y-%m-%d %H:%M} UTC by turbine_gnss {__version__}"))
+    B.append(("meta", f"Data date {start:%A %d %B %Y} · generated {dt.datetime.now(dt.timezone.utc):%Y-%m-%d %H:%M} UTC by turbine_gnss {__version__}"))
     if stamp:
         B.append(("warn", "SIMULATED DATA. The input file came from the simulator. Every number and figure in this report is fictitious."))
     B.append(("note", "One receiver only. This report describes what the receiver logged and how well it performed. It makes no comparison between sites and draws no conclusion about a turbine."))
@@ -437,6 +561,7 @@ def run_single(path, site=None, out_dir="report", formats=("html", "docx", "pdf"
 
     B.append(("h2", "1. Summary"))
     B.append(("ul", [
+        ("Location: ", "{}; nearest city {}.".format(*_place(ds))),
         ("Session: ", f"{minutes:.1f} minutes of raw measurements from {_hm(start)} to {_hm(stop)} UTC at {ds.rate_hz:g} Hz, receiver {rx}."),
         ("Completeness: ", f"{integ['logged']:,} of {integ['expected']:,} epochs logged, {len(integ['gaps'])} gap(s)."),
         ("Signal: ", f"mean C/N0 {_num(m['cno_L1'], 1)} dB-Hz on L1 and {_num(m['cno_L2'], 1)} dB-Hz on L2, with {_num(m['ntrk_L1'], 1)} L1 and {_num(m['ntrk_L2'], 1)} L2 signals tracked per epoch."),
@@ -449,7 +574,9 @@ def run_single(path, site=None, out_dir="report", formats=("html", "docx", "pdf"
 
     B.append(("h2", "2. Test record"))
     B.append(("table", ["Item", "Value"], [
-        ("Data date", f"{start:%d %B %Y}"),
+        ("Data date (UTC)", f"{start:%A %d %B %Y}"),
+        ("Location (latitude, longitude)", _place(ds)[0]),
+        ("Nearest city", _place(ds)[1]),
         ("Personnel", tw(test, "personnel")),
         ("Role recorded by the logger", tw(ds.meta, "role")),
         ("Receiver ID", rx),
@@ -472,10 +599,12 @@ def run_single(path, site=None, out_dir="report", formats=("html", "docx", "pdf"
     gaps = "0" if not integ["gaps"] else "; ".join(f"{n} epoch(s) at {_hm(t)}" for t, n in integ["gaps"][:5]) + (f"; and {len(integ['gaps']) - 5} more" if len(integ["gaps"]) > 5 else "")
     B.append(("table", ["Check", "Result"], [
         ("RXM-RAWX epochs in the file / with at least one signal", f"{full.msg_counts.get('RXM-RAWX', 0):,} / {integ['logged']:,}"
-         + ("" if full.msg_counts.get("RXM-RAWX", 0) == integ["logged"] else " (the rest came before the receiver tracked any signal)")),
+         + ("" if full.msg_counts.get("RXM-RAWX", 0) == integ["logged"] else " (the rest are outside the reported window or came before the receiver tracked any signal)")),
         ("Epochs expected / logged, first to last signal", f"{integ['expected']:,} / {integ['logged']:,}"),
         ("Epoch gaps", gaps),
-        ("Receiver output overruns (MON-COMMS)", "not logged" if integ["overruns"] is None else str(integ["overruns"]) + (" (transmit buffer errors flagged)" if integ["tx_errors"] else "")),
+        ("Receiver port overruns (MON-COMMS)", "not logged" if integ["overruns"] is None else str(integ["overruns"]) + (" (transmit buffer errors flagged)" if integ["tx_errors"] else "")),
+        ("Spoofing detector peak (NAV-STATUS)", _spoof_str(m["spoof_max"])),
+        ("Receiver CPU peak / max temp (MON-SYS)", f"{_num(m['cpu_max'], 0)}% / {_num(m['temp_max'], 0)} °C" if not math.isnan(m["cpu_max"]) else "not logged"),
         ("Logger's own counts (epochs, gaps, overruns)", f"{tw(ds.meta, 'epochs')}, {tw(ds.meta, 'epoch_gaps')}, {tw(ds.meta, 'overruns')}"),
     ]))
     dur, inv = _inventory(full, t0, t1)
@@ -485,6 +614,9 @@ def run_single(path, site=None, out_dir="report", formats=("html", "docx", "pdf"
     B.append(("h2", "5. Results"))
     B.append(("table", ["Metric", "Value"], [(lab, _cells(m, keys, dec)) for lab, keys, dec in ROWS]))
     B.append(("table", CONST_HEAD, _const_rows(ds, arr)))
+    B.extend(_notes(ds))
+    B.append(("p", DIR_NOTE))
+    B.append(("table", DIR_HEAD, _direction_rows(ds, arr)))
     if m["ref_is_mean"]:
         B.append(("note", "Position error is measured about the session's mean position because no reference coordinates were supplied. It shows scatter only."))
 
@@ -495,7 +627,7 @@ def run_single(path, site=None, out_dir="report", formats=("html", "docx", "pdf"
     B.append(("h2", "7. Method"))
     B.append(("ul", [
         ("", f"Analysis: turbine_gnss {__version__}. Metrics use the raw measurement window; records stamped before the receiver had valid time are left out."),
-        ("", f"Observations below {analysis.MIN_EL:g} degrees elevation are excluded. Cycle slips are carrier lock-time resets. Multipath is the dual-frequency code-minus-carrier combination with the mean removed per arc; arcs under 30 s are dropped."),
+        ("", f"Observations below {analysis.MIN_EL:g} degrees elevation are excluded. Cycle slips are losses of carrier lock lasting up to 10 s; longer ones, to 10 minutes, are listed as losses of lock. Typical multipath is 1.4826 times the median size, which a few outliers do not set. Multipath is the dual-frequency code-minus-carrier combination with the mean removed per arc; arcs under 30 s are dropped."),
         ("", "Position, velocity and reported-accuracy figures, and the PDOP and hAcc/vAcc metrics, use only epochs the receiver flagged as a valid fix (gnssFixOK). The DOP figure leaves out epochs with no solution."),
     ]))
 
@@ -527,7 +659,7 @@ table{border-collapse:collapse;width:100%;margin:12px 0 18px;font-size:13.5px}th
 th{background:#12355b;color:#fff;font-weight:600}tbody tr:nth-child(even){background:#f7f7f4}td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
 figure{margin:26px 0;text-align:center}img{max-width:100%;border:1px solid #e1e0d9}figcaption{color:#52514e;font-size:13.5px;margin:6px auto 0;max-width:860px;text-align:left}
 @media print{h1.part{break-before:page}figure,table{break-inside:avoid}nav{display:none}}"""
-_NUMERIC = __import__("re").compile(r"^[\s\d.,+\-/%naNA]+$")
+_NUMERIC = re.compile(r"^[\s\d.,+\-/%naNA]+$")
 
 
 def _num_cols(head, rows):

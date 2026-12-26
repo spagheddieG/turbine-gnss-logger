@@ -59,6 +59,8 @@ def utc_now():
 
 def fsync_dir(path):
     """Make a rename in path's folder survive a power cut."""
+    if os.name == "nt":
+        return
     fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
     try:
         os.fsync(fd)
@@ -138,6 +140,7 @@ class ReceiverLink:
                 return True, f"Connected: {v['module'] or 'u-blox receiver'}, firmware {v['fw']}, ID {self.live.uid or 'unknown'}"
             if self.is_demo:
                 break
+        self.close()
         return False, "Port opened, but the receiver did not answer a version request. Check the port and baud rate."
 
     def close(self):
@@ -167,7 +170,7 @@ class ReceiverLink:
                 break
             if not data:
                 continue
-            now = time.time()
+            now = time.monotonic()
             if self.logfile is not None:
                 with self.flock:
                     f = self.logfile
@@ -260,10 +263,13 @@ class ReceiverLink:
                 break
 
     def _wait(self, want, timeout=1.5):
-        end = time.time() + timeout
-        while time.time() < end:
+        end = time.monotonic() + timeout
+        while True:
+            rem = end - time.monotonic()
+            if rem <= 0:
+                break
             try:
-                key, p = self.replies.get(timeout=max(0.01, end - time.time()))
+                key, p = self.replies.get(timeout=max(0.01, rem))
             except queue.Empty:
                 break
             if want(key, p):
@@ -293,7 +299,7 @@ class ReceiverLink:
         """Apply the test plan configuration and read it back. Returns (ok, list of report lines)."""
         layers = f9p_config.LAYER_RAM | ((f9p_config.LAYER_BBR | f9p_config.LAYER_FLASH) if persist else 0)
         lines = []
-        items = f9p_config.plan_items(rate_hz, span=False)
+        items = f9p_config.plan_items(rate_hz, span=False, sys_mon=False)
         if not self._valset(items, layers):
             # some boards refuse the flash layer; the settings still work from RAM for this power cycle
             if persist and self._valset(items, f9p_config.LAYER_RAM):
@@ -302,21 +308,14 @@ class ReceiverLink:
             else:
                 return False, ["The receiver rejected the configuration (no acknowledgement). Nothing is guaranteed to have changed."]
         lines.append(f"Applied {len(items)} settings: {f9p_config.describe(rate_hz)}.")
-        span = f9p_config.span_items()
-        if self._valset(span, layers):
-            items += span
-        else:
-            lines.append("MON-SPAN is not supported by this firmware; RF spectrum will not be logged.")
-        # UART1 speed: harmless on native USB, required when the port is a USB-serial bridge to UART1.
-        self._send(f9p_config.valset([("CFG_UART1_BAUDRATE", f9p_config.UART_BAUD)], layers))
-        time.sleep(0.3)
-        if not self.is_demo:
-            old = self.ser.baudrate
-            self.ser.baudrate = f9p_config.UART_BAUD
-            if not self.poll_identity():
-                self.ser.baudrate = old
-                if not self.poll_identity():
-                    return False, lines + ["Lost contact with the receiver after changing the UART speed."]
+        for opt, note in (
+            (f9p_config.span_items(), "MON-SPAN is not supported by this firmware; RF spectrum will not be logged."),
+            (f9p_config.sys_items(), "MON-SYS is not supported by this firmware; receiver CPU/temperature will not be logged."),
+        ):
+            if self._valset(opt, layers):
+                items += opt
+            else:
+                lines.append(note)
         got = {}
         names = [n for n, _ in items]
         for i in range(0, len(names), 48):
@@ -354,21 +353,25 @@ class ReceiverLink:
         self._write_meta()
         with self.lock:
             self.live.reset_session()
-        self.log_bytes, self.log_start = 0, time.time()
-        self.logfile = open(self.log_path, "wb")
-        self._send(ubx.frame(ubx.MON_VER))  # so the firmware version is on record inside the file
+        now_m = time.monotonic()
+        with self.flock:
+            self.log_bytes, self.log_start = 0, now_m
+            self._last_flush = self._last_sync = now_m
+            self.logfile = open(self.log_path, "wb")
+        self._send(ubx.frame(ubx.MON_VER))     # so the firmware version and receiver ID are on record inside the file
+        self._send(ubx.frame(ubx.SEC_UNIQID))
         return self.log_path
 
     def _write_meta(self):
         # write-then-rename, so a power cut leaves the old sidecar or the new one, never half of one
-        path = os.path.splitext(self.log_path)[0] + ".json"
-        with open(path + ".tmp", "w") as f:
-            json.dump(self.meta, f, indent=1)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(path + ".tmp", path)
-        fsync_dir(path)
-
+        with self.flock:
+            path = os.path.splitext(self.log_path)[0] + ".json"
+            with open(path + ".tmp", "w") as f:
+                json.dump(self.meta, f, indent=1)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(path + ".tmp", path)
+            fsync_dir(path)
 
     def save_meta(self):
         """Record the counts so far in the sidecar, while the log stays open."""
@@ -395,14 +398,22 @@ class ReceiverLink:
             f, self.logfile = self.logfile, None
             if f is None:
                 return None
-            f.flush()
             try:
+                f.flush()
                 os.fsync(f.fileno())
+            except OSError as e:
+                if not self.error:
+                    self.error = f"Cannot flush log file: {e}"
+            try:
+                f.close()
             except OSError:
                 pass
-            f.close()
         self.meta["stop_utc"] = utc_now().isoformat()
-        self.save_meta()
+        try:
+            self.save_meta()
+        except OSError as e:
+            if not self.error:
+                self.error = f"Cannot write sidecar: {e}"
         return self.log_path
 
     @property

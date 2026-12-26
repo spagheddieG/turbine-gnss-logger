@@ -81,22 +81,29 @@ def _bins30(ds, sky, band=0, bin_ms=30000):
 
 
 def fig_sky_cn0(fp, rf, afp, arf, turbine, out, stamp="", segs=None):
+    has_l2 = (afp["sky"] & (fp.raw["band"] == 1) & ~np.isnan(fp.raw["el"])).any() and \
+             (arf["sky"] & (rf.raw["band"] == 1) & ~np.isnan(rf.raw["el"])).any()
+    bands = (0, 1) if has_l2 else (0,)
     with matplotlib.rc_context(RC):
-        fig = Figure(figsize=(13, 4.9))
-        axs = fig.subplots(1, 3, subplot_kw=dict(projection="polar"), gridspec_kw=dict(wspace=0.35))
-        kf, cf, azf, elf = _bins30(fp, afp["sky"])
-        kr, cr, azr, elr = _bins30(rf, arf["sky"])
-        for ax, c, az, el, ttl in ((axs[0], cf, azf, elf, "Footprint: L1 C/N0"), (axs[1], cr, azr, elr, "Reference: L1 C/N0")):
-            _polar(ax, ttl)
-            sc = ax.scatter(np.radians(az), 90 - el, c=c, cmap=SEQ, vmin=34, vmax=48, s=5, linewidths=0)
-        _turbine(axs[0], turbine)
-        fig.colorbar(sc, ax=axs[:2], orientation="horizontal", fraction=0.045, pad=0.1, label="C/N0, 30 s mean (dB-Hz)")
-        _, a, b = np.intersect1d(kf, kr, return_indices=True)
-        _polar(axs[2], "Footprint minus reference")
-        sd = axs[2].scatter(np.radians(azf[a]), 90 - elf[a], c=cf[a] - cr[b], cmap=DIV, vmin=-4, vmax=4, s=5, linewidths=0)
-        _turbine(axs[2], turbine, False)
-        _mark_hits(axs[2], segs)
-        fig.colorbar(sd, ax=axs[2], orientation="horizontal", fraction=0.045, pad=0.16 if segs and any(g["hit"] for g in segs) else 0.1, label="C/N0 difference (dB)")
+        fig = Figure(figsize=(13, 4.9 * len(bands) + (0.4 if len(bands) > 1 else 0)))
+        axs = fig.subplots(len(bands), 3, subplot_kw=dict(projection="polar"), gridspec_kw=dict(wspace=0.35, hspace=0.38), squeeze=False)
+        for row, b in enumerate(bands):
+            kf, cf, azf, elf = _bins30(fp, afp["sky"], b)
+            kr, cr, azr, elr = _bins30(rf, arf["sky"], b)
+            vmin, vmax = (34, 48) if b == 0 else (30, 46)
+            for col_i, (c, az, el, ttl) in enumerate(((cf, azf, elf, f"Footprint: L{b + 1} C/N0"), (cr, azr, elr, f"Reference: L{b + 1} C/N0"))):
+                _polar(axs[row, col_i], ttl)
+                sc = axs[row, col_i].scatter(np.radians(az), 90 - el, c=c, cmap=SEQ, vmin=vmin, vmax=vmax, s=5, linewidths=0)
+            _turbine(axs[row, 0], turbine, label=(row == 0))
+            fig.colorbar(sc, ax=axs[row, :2], orientation="horizontal", fraction=0.045, pad=0.1, label=f"L{b + 1} C/N0, 30 s mean (dB-Hz)")
+            _, a, bi = np.intersect1d(kf, kr, return_indices=True)
+            _polar(axs[row, 2], f"L{b + 1}: footprint minus reference")
+            sd = axs[row, 2].scatter(np.radians(azf[a]), 90 - elf[a], c=cf[a] - cr[bi], cmap=DIV, vmin=-4, vmax=4, s=5, linewidths=0)
+            _turbine(axs[row, 2], turbine, False)
+            if b == 0:
+                _mark_hits(axs[row, 2], segs)
+            pad = 0.16 if (b == 0 and segs and any(g["hit"] for g in segs)) else 0.1
+            fig.colorbar(sd, ax=axs[row, 2], orientation="horizontal", fraction=0.045, pad=pad, label="C/N0 difference (dB)")
         return _save(fig, out, "fig1_skyplot_cn0.png", stamp)
 
 
@@ -126,41 +133,6 @@ def fig_cn0_elevation(fp, rf, afp, arf, turbine, out, stamp=""):
         return _save(fig, out, "fig2_cn0_elevation.png", stamp)
 
 
-def fig_blade(blade, out, stamp=""):
-    if blade is None:
-        return None
-    with matplotlib.rc_context(RC):
-        fig = Figure(figsize=(11, 3.8))
-        axs = fig.subplots(1, 2)
-        w = blade["win"]
-        t = blade["t"][w]
-        if len(t):
-            r = (blade["rt"] >= t[0]) & (blade["rt"] <= t[-1])
-            axs[0].plot((blade["rt"][r] - t[0]) / 1000, blade["rf"][r], color=GREY, lw=1.5, label="Reference")
-            axs[0].plot((t - t[0]) / 1000, blade["fp"][w], color=BLUE, lw=1.8, label="Footprint")
-        axs[0].set_title(f"{blade['sat']} L1 C/N0 in a flagged window (30 s)")
-        axs[0].set_xlabel("Time (s)")
-        axs[0].set_ylabel("C/N0 (dB-Hz)")
-        axs[0].legend(loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=2)
-        if "p_rf" in blade:
-            axs[1].semilogy(blade["f_rf"][1:], blade["p_rf"][1:], color=GREY, lw=1.5)
-        if "p_fp" in blade:
-            axs[1].semilogy(blade["f"][1:], blade["p_fp"][1:], color=BLUE, lw=1.5)
-        fb, src = (blade["fbp_log"][0], "field log") if blade.get("fbp_log") else (blade.get("fbp_data"), "from data")
-        if fb:
-            for h in (1, 2, 3):
-                if h * fb < blade["fs"] / 2:
-                    axs[1].axvline(h * fb, color=INK, lw=0.8, ls=(0, (3, 3)))
-                    if h == 1 or fb > 0.4:   # harmonic labels collide when the lines are close together
-                        axs[1].text(h * fb + 0.02, 0.92, f"peak rate\n{fb:.2f} Hz ({src})" if h == 1 else f"{h}x",
-                                    transform=axs[1].get_xaxis_transform(), fontsize=8, va="top", color=INK)
-        axs[1].set_title(f"{blade['sat']} L1 C/N0 spectrum")
-        axs[1].set_xlabel("Frequency (Hz)")
-        axs[1].set_ylabel("PSD (dB²/Hz)")
-        axs[1].set_xlim(0, blade["fs"] / 2)
-        return _save(fig, out, "fig3_blade_modulation.png", stamp)
-
-
 def fig_slips(fp, rf, afp, arf, turbine, out, stamp="", segs=None):
     with matplotlib.rc_context(RC):
         fig = Figure(figsize=(9, 4.6))
@@ -179,6 +151,8 @@ def fig_slips(fp, rf, afp, arf, turbine, out, stamp="", segs=None):
 
 
 def fig_position(fp, rf, afp, arf, mf, mr, out, stamp=""):
+    if not (afp["good"].any() or arf["good"].any()):
+        return None
     with matplotlib.rc_context(RC):
         fig = Figure(figsize=(10, 7.4))
         gs = fig.add_gridspec(2, 2, height_ratios=[1.5, 1], hspace=0.35)
@@ -187,7 +161,7 @@ def fig_position(fp, rf, afp, arf, mf, mr, out, stamp=""):
             e, n, _ = arr["enu"]
             if arr["good"].any():
                 lim = max(lim, float(np.ceil(np.percentile(np.abs(np.r_[e[arr["good"]], n[arr["good"]]]), 99.5))))
-        t0 = min(fp.pvt["tk"].min(), rf.pvt["tk"].min())
+        t0 = _t0(fp, rf)
         ax_t = fig.add_subplot(gs[1, :])
         for j, ((lab, col), ds, arr, m) in enumerate(zip(PAIR[::-1], (fp, rf), (afp, arf), (mf, mr))):
             e, n, _ = arr["enu"]
@@ -217,10 +191,12 @@ def fig_position(fp, rf, afp, arf, mf, mr, out, stamp=""):
 
 
 def fig_sats_pdop(fp, rf, out, stamp=""):
+    if not (len(fp.pvt["tk"]) or len(rf.pvt["tk"])):
+        return None
     with matplotlib.rc_context(RC):
         fig = Figure(figsize=(10, 5))
         axs = fig.subplots(2, 1, sharex=True)
-        t0 = min(fp.pvt["tk"].min(), rf.pvt["tk"].min())
+        t0 = _t0(fp, rf)
         top = 2.0
         for (lab, col), ds in zip(PAIR, (rf, fp)):
             step = max(1, int(len(ds.pvt["tk"]) // 3000))
@@ -595,7 +571,7 @@ def fig_d_slips(ds, arr, out, tag, stamp=""):
         axs[0].set_yticks(range(len(sats)))
         axs[0].set_yticklabels([_sat_label(k) for k in sats], fontsize=6)
         axs[0].set_ylim(len(sats) - 0.5, -0.5)
-        axs[0].set_title("Cycle slips per satellite (each mark is one carrier lock-time reset)")
+        axs[0].set_title("Cycle slips per satellite (each mark is one loss of carrier lock)")
         axs[0].legend(loc="lower right", bbox_to_anchor=(1, 1), ncol=2, fontsize=8, markerscale=1.5, borderaxespad=0.1)
         axs[1].set_title("Cumulative cycle slips")
         axs[1].set_ylabel("Slips")
@@ -604,6 +580,31 @@ def fig_d_slips(ds, arr, out, tag, stamp=""):
         axs[1].legend(loc="upper left", ncol=2, fontsize=8)
         fig.tight_layout()
         return _save(fig, out, f"{tag}_slips.png", stamp)
+
+
+def fig_d_sys(ds, out, tag, stamp=""):
+    """Receiver CPU load, memory usage and internal temperature (MON-SYS)."""
+    sy = getattr(ds, "sys", None)
+    if not sy or not len(sy["tk"]):
+        return None
+    t0 = ds.raw["tk"].min()
+    tm = _minutes(sy["tk"], t0)
+    with matplotlib.rc_context(RC):
+        fig = Figure(figsize=(11, 4.8))
+        axs = fig.subplots(2, 1, sharex=True)
+        axs[0].plot(tm, sy["cpu"], color=BLUE, lw=1.3, label="CPU load")
+        axs[0].plot(tm, sy["cpu_max"], color=ORANGE, lw=1.0, ls="--", label="CPU peak")
+        axs[0].plot(tm, sy["mem"], color=GREEN, lw=1.1, label="Memory")
+        axs[0].set_title("Receiver CPU and memory usage (MON-SYS)")
+        axs[0].set_ylabel("%")
+        axs[0].set_ylim(0, 105)
+        _legend(axs[0], 3)
+        axs[1].plot(tm, sy["temp"], color=BLUE, lw=1.3)
+        axs[1].set_title("Receiver internal temperature")
+        axs[1].set_ylabel("°C")
+        axs[1].set_xlabel("Time into session (min)")
+        fig.tight_layout()
+        return _save(fig, out, f"{tag}_sys.png", stamp)
 
 
 def data_figures(ds, arr, m, out, tag, stamp=""):
@@ -620,6 +621,7 @@ def data_figures(ds, arr, m, out, tag, stamp=""):
         (fig_d_clock(ds, out, tag, stamp), "Receiver clock bias and drift."),
         (fig_d_rf(ds, out, tag, stamp), "RF front-end state per RF block: AGC gain, noise level and jamming indicator."),
         (fig_d_spectrum(ds, out, tag, stamp), "RF spectrum per block over time, and its mean with the min-to-max envelope."),
+        (fig_d_sys(ds, out, tag, stamp), "Receiver health (MON-SYS): CPU load, peak CPU, memory usage and internal temperature."),
     ]
     return [(p, c) for p, c in figs if p]
 
@@ -698,28 +700,197 @@ def fig_x_cn0(fp, rf, afp, arf, out, stamp=""):
 
 
 def fig_x_cn0_sats(fp, rf, afp, arf, out, stamp=""):
-    """L1 C/N0 difference per satellite against time."""
+    """L1 and L2 C/N0 difference per satellite against time."""
     bin_ms = 60000
-    k, d, _ = _cn0_pairs(fp, rf, afp, arf, 0, bin_ms)
-    if not len(k):
-        return None
-    sat, col = k // 10 ** 9, k % 10 ** 9 - _t0(fp, rf) // bin_ms % 10 ** 9
+    t0_bin = _t0(fp, rf) // bin_ms % 10 ** 9
     order = {g: i for i, g in enumerate(CONST)}
-    sats = sorted(np.unique(sat), key=lambda x: (order.get(x // 256, 99), x % 256))
+    panels = []
+    for b in (0, 1):
+        k, d, _ = _cn0_pairs(fp, rf, afp, arf, b, bin_ms)
+        if len(k):
+            panels.append((b, k, d))
+    if not panels:
+        return None
+    sats = sorted(np.unique(np.concatenate([k // 10 ** 9 for _, k, _ in panels])), key=lambda x: (order.get(x // 256, 99), x % 256))
     row = {x: i for i, x in enumerate(sats)}
-    grid = np.full((len(sats), int(col.max()) + 1), np.nan)
-    grid[[row[x] for x in sat], col] = d
+    ncols = max(int((k % 10 ** 9 - t0_bin).max()) for _, k, _ in panels) + 1
     with matplotlib.rc_context(RC):
-        fig = Figure(figsize=(11, 1.4 + 0.13 * len(sats)))
-        ax = fig.subplots()
-        im = ax.imshow(grid, aspect="auto", interpolation="nearest", cmap=DIV, vmin=-6, vmax=6, extent=(0, grid.shape[1], len(sats) - 0.5, -0.5))
-        ax.set_yticks(range(len(sats)))
-        ax.set_yticklabels([_sat_label(x) for x in sats], fontsize=6)
-        ax.grid(False)
-        ax.set_title("L1 C/N0, footprint minus reference, per satellite (1 min means; blank = not tracked at both sites)")
-        ax.set_xlabel("Time into session (min)")
-        fig.colorbar(im, ax=ax, fraction=0.025, pad=0.01, label="Difference (dB)")
+        fig = Figure(figsize=(11, 1.4 + 0.12 * len(sats) * len(panels)))
+        axs = fig.subplots(len(panels), 1, sharex=True, squeeze=False)[:, 0]
+        for ax, (b, k, d) in zip(axs, panels):
+            sat, col = k // 10 ** 9, k % 10 ** 9 - t0_bin
+            grid = np.full((len(sats), ncols), np.nan)
+            grid[[row[x] for x in sat], col] = d
+            im = ax.imshow(grid, aspect="auto", interpolation="nearest", cmap=DIV, vmin=-6, vmax=6, extent=(0, ncols, len(sats) - 0.5, -0.5))
+            ax.set_yticks(range(len(sats)))
+            ax.set_yticklabels([_sat_label(x) for x in sats], fontsize=6)
+            ax.grid(False)
+            ax.set_title(f"L{b + 1} C/N0, footprint minus reference, per satellite (1 min means; blank = not tracked at both sites)")
+        axs[-1].set_xlabel("Time into session (min)")
+        fig.colorbar(im, ax=axs, fraction=0.025, pad=0.01, label="Difference (dB)")
         return _save(fig, out, "delta_cn0_sats.png", stamp)
+
+
+def _shade_az(ax, turbine):
+    if turbine is None:
+        return
+    half = turbine.rotor_ang / max(np.cos(np.radians(turbine.hub_el)), 0.15)
+    lo, hi = (turbine.bearing - half) % 360, (turbine.bearing + half) % 360
+    if lo < hi:
+        ax.axvspan(lo, hi, color=GRID, alpha=0.6, lw=0)
+    else:
+        ax.axvspan(lo, 360, color=GRID, alpha=0.6, lw=0)
+        ax.axvspan(0, hi, color=GRID, alpha=0.6, lw=0)
+    ax.axvline(turbine.bearing, color=INK, lw=0.8, ls=":")
+
+
+def fig_x_azimuth(fp, rf, afp, arf, turbine, out, stamp=""):
+    """Matched C/N0 difference, tracking availability and cycle slips binned by azimuth."""
+    edges = np.arange(0, 361, 10)
+    mid = edges[:-1] + 5.0
+    with matplotlib.rc_context(RC):
+        fig = Figure(figsize=(11, 7.6))
+        axs = fig.subplots(3, 1, sharex=True)
+        for b, col in ((0, BLUE), (1, ORANGE)):
+            kf, cf, azf, _ = _bins30(fp, afp["sky"], b, 10000)
+            kr, cr, _, _ = _bins30(rf, arf["sky"], b, 10000)
+            _, i, j = np.intersect1d(kf, kr, return_indices=True)
+            if len(i):
+                d = cf[i] - cr[j]
+                idx = np.digitize(azf[i] % 360, edges) - 1
+                mu = np.array([d[idx == m].mean() if (idx == m).any() else np.nan for m in range(len(mid))])
+                sd = np.array([d[idx == m].std() if (idx == m).any() else np.nan for m in range(len(mid))])
+                axs[0].fill_between(mid, mu - sd, mu + sd, color=col, alpha=0.14, lw=0)
+                axs[0].plot(mid, mu, color=col, lw=1.8, marker="o", ms=3, label=f"L{b + 1}")
+            # tracking availability vs. reference by azimuth (1 s bins)
+            sel_r = arf["sky"] & (rf.raw["band"] == b) & ~np.isnan(rf.raw["az"])
+            sel_f = afp["sky"] & (fp.raw["band"] == b)
+            if sel_r.any():
+                kr1 = (rf.raw["gnss"][sel_r].astype(np.int64) * 256 + rf.raw["sv"][sel_r]) * 10 ** 9 + (rf.raw["tk"][sel_r] // 1000 % 10 ** 9)
+                ukr, ur_idx = np.unique(kr1, return_index=True)
+                az_r = rf.raw["az"][sel_r][ur_idx] % 360
+                kf1 = (fp.raw["gnss"][sel_f].astype(np.int64) * 256 + fp.raw["sv"][sel_f]) * 10 ** 9 + (fp.raw["tk"][sel_f] // 1000 % 10 ** 9) if sel_f.any() else np.zeros(0, np.int64)
+                hit = np.isin(ukr, np.unique(kf1)).astype(float)
+                idx = np.digitize(az_r, edges) - 1
+                av = np.array([100 * hit[idx == m].mean() if (idx == m).sum() >= 5 else np.nan for m in range(len(mid))])
+                axs[1].plot(mid, av, color=col, lw=1.8, marker="o", ms=3, label=f"L{b + 1}")
+        for lab, col, ds, arr, off in (("Reference", GREY, rf, arf, -2.0), ("Footprint", BLUE, fp, afp, 2.0)):
+            s = arr["slip"] & ~np.isnan(ds.raw["az"])
+            cnt, _ = np.histogram(ds.raw["az"][s] % 360, bins=edges)
+            axs[2].bar(mid + off, cnt, width=3.8, color=col, label=lab)
+        for ax in axs:
+            _shade_az(ax, turbine)
+        axs[0].axhline(0, color=AXIS, lw=0.8)
+        axs[0].set_title("Matched C/N0 difference against azimuth (10° bins, mean ± 1σ)")
+        axs[0].set_ylabel("Difference (dB)")
+        _legend(axs[0], 2)
+        axs[1].set_title("Tracking availability at footprint relative to reference (1 s bins)")
+        axs[1].set_ylabel("% tracked")
+        axs[1].set_ylim(0, 108)
+        axs[1].legend(loc="lower left", ncol=2, fontsize=8)
+        axs[2].set_title("Cycle slips by azimuth (both bands)")
+        axs[2].set_ylabel("Slips")
+        axs[2].set_xlabel("Azimuth (deg from north)")
+        axs[2].set_xlim(0, 360)
+        axs[2].set_xticks(np.arange(0, 361, 45))
+        _legend(axs[2], 2)
+        fig.tight_layout()
+        return _save(fig, out, "delta_azimuth.png", stamp)
+
+
+def fig_x_multipath(fp, rf, afp, arf, turbine, out, stamp=""):
+    """Code multipath RMS (MP1, MP2) at both sites against elevation, azimuth and time."""
+    mpf, mpr = afp["mp"], arf["mp"]
+    if not len(mpf["tk"]) and not len(mpr["tk"]):
+        return None
+    t0 = _t0(fp, rf)
+    el_edges = np.arange(5, 91, 5)
+    el_mid = el_edges[:-1] + 2.5
+    az_edges = np.arange(0, 361, 15)
+    az_mid = az_edges[:-1] + 7.5
+    with matplotlib.rc_context(RC):
+        fig = Figure(figsize=(11, 7.2))
+        gs = fig.add_gridspec(2, 2, hspace=0.38)
+        ax_el, ax_az, ax_t = fig.add_subplot(gs[0, 0]), fig.add_subplot(gs[0, 1]), fig.add_subplot(gs[1, :])
+        for (lab, col), mp in zip(PAIR, (mpr, mpf)):
+            if not len(mp["tk"]):
+                continue
+            for key, ls in (("mp1", "-"), ("mp2", (0, (4, 2)))):
+                idx = np.digitize(mp["el"], el_edges) - 1
+                rms = np.array([np.sqrt(np.mean(mp[key][idx == m] ** 2)) if (idx == m).sum() >= 10 else np.nan for m in range(len(el_mid))])
+                ax_el.plot(el_mid, rms, color=col, lw=1.6, ls=ls, label=f"{lab} {key.upper()}")
+                idx_a = np.digitize(mp["az"] % 360, az_edges) - 1
+                rms_a = np.array([np.sqrt(np.mean(mp[key][idx_a == m] ** 2)) if (idx_a == m).sum() >= 10 else np.nan for m in range(len(az_mid))])
+                ax_az.plot(az_mid, rms_a, color=col, lw=1.6, ls=ls, label=f"{lab} {key.upper()}")
+            tm, sq = _binmean(mp["tk"], mp["mp1"] ** 2, t0, 60000)
+            ax_t.plot(tm, np.sqrt(sq), color=col, lw=1.4, label=f"{lab} MP1")
+        if turbine is not None:
+            ax_el.axvspan(max(5, turbine.hub_el - turbine.rotor_ang), min(90, turbine.hub_el + turbine.rotor_ang), color=GRID, alpha=0.5, lw=0)
+            _shade_az(ax_az, turbine)
+        ax_el.set_title("Code multipath RMS against elevation")
+        ax_el.set_xlabel("Elevation (deg)")
+        ax_el.set_ylabel("RMS (m)")
+        ax_el.set_xlim(5, 90)
+        _legend(ax_el, 2)
+        ax_az.set_title("Code multipath RMS against azimuth (15° bins)")
+        ax_az.set_xlabel("Azimuth (deg)")
+        ax_az.set_ylabel("RMS (m)")
+        ax_az.set_xlim(0, 360)
+        ax_az.set_xticks(np.arange(0, 361, 90))
+        _legend(ax_az, 2)
+        ax_t.set_title("MP1 RMS against time (1 min bins)")
+        ax_t.set_xlabel("Time into session (min)")
+        ax_t.set_ylabel("RMS (m)")
+        _legend(ax_t, 2)
+        return _save(fig, out, "delta_multipath.png", stamp)
+
+
+def fig_x_signals(fp, rf, afp, arf, out, stamp=""):
+    """NAV-SIG pseudorange residuals & solution usage, and RXM-RAWX pseudorange stdev."""
+    has_sig = hasattr(fp, "sig") and hasattr(rf, "sig") and (len(fp.sig["tk"]) or len(rf.sig["tk"]))
+    has_std = "prstd" in fp.raw and "prstd" in rf.raw
+    if not (has_sig or has_std):
+        return None
+    t0 = _t0(fp, rf)
+    edges = np.arange(5, 91, 5)
+    mid = edges[:-1] + 2.5
+    with matplotlib.rc_context(RC):
+        fig = Figure(figsize=(11, 7.2))
+        gs = fig.add_gridspec(2, 2, hspace=0.38)
+        ax_res, ax_std, ax_use = fig.add_subplot(gs[0, 0]), fig.add_subplot(gs[0, 1]), fig.add_subplot(gs[1, :])
+        for (lab, col), ds, arr in zip(PAIR, (rf, fp), (arf, afp)):
+            if has_sig and len(ds.sig["tk"]):
+                sg = ds.sig
+                for b, ls in ((0, "-"), (1, (0, (4, 2)))):
+                    sel = (sg["band"] == b) & sg["pr_used"] & ~np.isnan(sg["el"])
+                    idx = np.digitize(sg["el"][sel], edges) - 1
+                    rms = np.array([np.sqrt(np.mean(sg["prres"][sel][idx == m] ** 2)) if (idx == m).sum() >= 5 else np.nan for m in range(len(mid))])
+                    ax_res.plot(mid, rms, color=col, lw=1.6, ls=ls, label=f"{lab} L{b + 1}")
+                sel_all = (sg["band"] >= 0) & ~(sg["el"] < 5.0)
+                if sel_all.any():
+                    tm, pct = _binmean(sg["tk"][sel_all], 100.0 * sg["pr_used"][sel_all], t0, 30000)
+                    ax_use.plot(tm * 0.5, pct, color=col, lw=1.3, label=lab)
+            if has_std:
+                sel = arr["sky"] & (ds.raw["band"] == 0) & ~np.isnan(ds.raw["el"])
+                idx = np.digitize(ds.raw["el"][sel], edges) - 1
+                mu = np.array([ds.raw["prstd"][sel][idx == m].mean() if (idx == m).sum() >= 10 else np.nan for m in range(len(mid))])
+                ax_std.plot(mid, mu, color=col, lw=1.8, marker="o", ms=3, label=lab)
+        ax_res.set_title("Pseudorange residual RMS (NAV-SIG, used signals)")
+        ax_res.set_xlabel("Elevation (deg)")
+        ax_res.set_ylabel("RMS (m)")
+        ax_res.set_xlim(5, 90)
+        _legend(ax_res, 2)
+        ax_std.set_title("Reported L1 pseudorange stdev (RXM-RAWX)")
+        ax_std.set_xlabel("Elevation (deg)")
+        ax_std.set_ylabel("Mean prStdev (m)")
+        ax_std.set_xlim(5, 90)
+        _legend(ax_std, 2)
+        ax_use.set_title("Tracked signals used in navigation solution (NAV-SIG, 30 s means)")
+        ax_use.set_xlabel("Time into session (min)")
+        ax_use.set_ylabel("% used")
+        ax_use.set_ylim(0, 108)
+        ax_use.legend(loc="lower left", ncol=2, fontsize=8)
+        return _save(fig, out, "delta_signals.png", stamp)
 
 
 def fig_x_tracking(fp, rf, out, stamp=""):
@@ -821,15 +992,20 @@ def fig_x_position(fp, rf, afp, arf, out, stamp=""):
         ax.set_ylabel("m")
         _legend(ax, 3)
         ax = fig.add_subplot(gs[1, 0])
+        h_lim = lim
         for (lab, col), ds, arr in zip(PAIR, (rf, fp), (arf, afp)):
             g = arr["good"]
             h = np.sort(np.hypot(arr["enu"][0], arr["enu"][1])[g])
-            ax.plot(h, np.linspace(0, 100, len(h)), color=col, lw=1.6, label=lab)
-        ax.set_xlim(0, 1.5 * lim)
-        ax.set_title("Horizontal error, cumulative distribution")
-        ax.set_xlabel("Horizontal error (m)")
+            v = np.sort(np.abs(arr["enu"][2])[g])
+            if len(h):
+                h_lim = max(h_lim, float(np.percentile(h, 99.5)), float(np.percentile(v, 99.5)))
+                ax.plot(h, np.linspace(0, 100, len(h)), color=col, lw=1.6, label=f"{lab} horiz.")
+                ax.plot(v, np.linspace(0, 100, len(v)), color=col, lw=1.2, ls=(0, (4, 2)), label=f"{lab} vert.")
+        ax.set_xlim(0, 1.15 * h_lim)
+        ax.set_title("Horizontal & vertical error, cumulative distribution")
+        ax.set_xlabel("Position error (m)")
         ax.set_ylabel("% of valid fixes")
-        ax.legend(loc="lower right", fontsize=8)
+        ax.legend(loc="lower right", ncol=2, fontsize=8)
         ax = fig.add_subplot(gs[1, 1])
         for (lab, col), ds, arr in zip(PAIR, (rf, fp), (arf, afp)):
             g = arr["good"]

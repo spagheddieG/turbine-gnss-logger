@@ -13,7 +13,7 @@ Two identical u-blox ZED-F9P receivers log raw L1/L2 data at the same time:
 - the **footprint** receiver sits close to the turbine (within about 300 ft);
 - the **reference** receiver sits about a mile away under open sky.
 
-Because both see the same satellites at the same moment, with nearly the same atmosphere and the same orbit and clock errors, whatever differs between the two logs comes from the local surroundings. Before the main session, both receivers run side by side for a **baseline**, which shows how much two units differ when nothing separates them. A difference in the main session counts as an effect of the site only when it is more than twice the baseline difference.
+Because both see the same satellites at the same moment, with nearly the same atmosphere and the same orbit and clock errors, whatever differs between the two logs comes from the local surroundings. Before the main session, both receivers run side by side for a **baseline**, which shows how much two units differ when nothing separates them. It does not show how much the two sites differ without a turbine (trees, buildings, terrain), so a difference larger than the baseline is not by itself a turbine effect. The strongest evidence is the turbine stopped, running, then stopped again with the footprint antenna in one place.
 
 The study is a characterization: it reports what was observed and how large it was. There are no pass/fail criteria. Positioning is standalone (no RTK or other corrections).
 
@@ -36,7 +36,7 @@ No measurements of the turbine are required. If its position and size are known,
 
 An example report, generated from simulated data, is in `sample_report/`.
 
-**Status: tested only against the built-in simulated receiver, on Linux.** Neither tool has been run against real F9P hardware yet. Do the bench check below before relying on it in the field.
+**Status: bench-tested on real ZED-F9P hardware and Raspberry Pi 5 field units, and end-to-end tested against the built-in simulator.** Run the bench check below on each kit before relying on it in the field.
 
 ## Install
 
@@ -88,7 +88,7 @@ python f9p_logger.py
 ```
 
 1. **Connect.** Pick the receiver's port (u-blox devices are listed first) and press Connect. Baud `auto` tries the common speeds. The two `DEMO` ports are simulated receivers for practice.
-2. **Configure.** "Apply test configuration" sends the plan's section 5 settings, then reads every setting back and reports any mismatch. It sets GPS, Galileo, GLONASS and BeiDou on L1/L2, SBAS off, 5 Hz, UBX only, on both the USB and UART1 ports, and raises UART1 to 460800 baud. "Save to receiver flash" (on by default) keeps the settings through a power cycle; untick it to change RAM only.
+2. **Configure.** "Apply test configuration" sends the plan's section 5 settings, then reads every setting back and reports any mismatch. It sets GPS, Galileo, GLONASS and BeiDou on L1/L2, SBAS off, 5 Hz, UBX only on USB (disabling UART1 outputs), including `NAV-STATUS`, `NAV-COV`, and (when supported by firmware) `MON-SPAN` and `MON-SYS`. "Save to receiver flash" (on by default) keeps the settings through a power cycle; untick it to change RAM only.
 3. **Session.** Choose baseline or main, the receiver's role (footprint or reference), antenna details and a folder. For the footprint receiver you can enter the turbine's distance, bearing, hub height and rotor diameter; the rotor outline then appears on the sky view and is passed to the report.
 4. **Start logging.** Watch the status banner: green means logging with no gaps; amber means gaps or receiver overruns were seen.
 5. **Field log.** Enter the stopwatch time for 10 blade passes, nacelle heading, wind and notes; each entry is stamped in UTC.
@@ -136,7 +136,8 @@ For deployments with no screen and no network, a Pi becomes a field unit that re
 Set up each Pi once, with a name that says its role:
 
 ```
-sudo deploy/install.sh turbine-footprint     # on the other Pi: turbine-reference
+sudo deploy/install.sh turbine-footprint          # on the other Pi: turbine-reference
+sudo deploy/install.sh turbine-footprint normal   # on a Pi 3 or 4, whose LED works the other way round
 ```
 
 This sets the hostname (and stops cloud-init from resetting it at boot), then installs and starts the `turbine-logger` service. The service runs `python3 f9p_logger.py --field`:
@@ -158,6 +159,8 @@ The green activity LED shows the state:
 | Steady on | Recording with a valid fix |
 | Fast blink | Error: wrong unit name, receiver not answering, or configuration rejected. The service retries every 5 s |
 
+If the LED shows the opposite, rerun the installer with the other polarity (`normal` or `inverted`) as the last word. The first install assumes `inverted` (Ubuntu 24.04 on a Raspberry Pi 5); later installs keep the setting unless you give one.
+
 Back at the lab, connect Ethernet and copy `~/field_data` off with `rsync` or `scp`, or read the SD card. The units record continuously, so note in the field log the UTC times of the baseline (both units side by side) and of the main session. Cut each one out with the report's `--window` and `--baseline-window` options; the same files can serve as both:
 
 ```
@@ -175,7 +178,9 @@ To report on everything you have pulled in one go, point `--all` at the folder:
 python make_report.py --all field_data
 ```
 
-Each footprint collect that overlaps a reference collect in time gets a comparison report, and every other collect gets a single-receiver report, all under `field_data/reports/`. Files pulled twice into different folders count once (the larger copy). Reports newer than their data are skipped, so re-running after the next pull only redoes what changed. Batch reports have no baseline and no site file; use the commands above for the final report.
+Each footprint collect that overlaps a reference collect in time gets a comparison report, and every other collect gets a single-receiver report, all under `field_data/reports/`. Files pulled twice into different folders count once (the larger copy). Reports newer than both their data and the report code are skipped, so re-running after the next pull only redoes what changed, and updating the code redoes them all. Batch reports have no baseline and no site file; use the commands above for the final report.
+
+The nearest city comes from a short built-in list (`CITIES` in `turbine_gnss/geom.py`, Ohio only), so no site coordinates leave the computer. Add a line there when testing elsewhere.
 
 To use a unit by hand over SSH, stop the service first, because it holds the receiver's port: `sudo systemctl stop turbine-logger`. Start it again with `sudo systemctl start turbine-logger`. To see its output: `journalctl -u turbine-logger -f`.
 
@@ -224,9 +229,9 @@ Copy the logger's `.json` and `_fieldlog.csv` files along with each `.ubx` file;
 | Part | Contents |
 | --- | --- |
 | 1. Test overview | Summary table of both receivers, test record, deviations, turbine state, data integrity, co-located baseline |
-| 2. Footprint receiver | That receiver alone: metrics, signals by constellation, messages logged, and 11 figures (sky plot, C/N0 per satellite, C/N0 against elevation, cycle slips, tracking, DOP, position, multipath, clock, RF state, RF spectrum) |
+| 2. Footprint receiver | That receiver alone: metrics, signals by constellation, messages logged, and 12 figures (sky plot, C/N0 per satellite, C/N0 against elevation, cycle slips, tracking, DOP, position, multipath, clock, RF state, RF spectrum, receiver CPU/temperature) |
 | 3. Reference receiver | The same, for the reference receiver |
-| 4. Differences | Footprint minus reference: metric table beside the baseline difference, 13 figures (C/N0 on the sky, by elevation, by satellite and over time; tracking; cycle slips; position; RF), and the measured evidence for each of the four questions |
+| 4. Differences | Footprint minus reference: metric table, matched-satellite differences and behind-rotor vs. clear-sky breakdown beside the baseline, 15 figures (L1/L2 C/N0 on the sky, by elevation, by satellite, by azimuth and over time; tracking; cycle slips; multipath; NAV-SIG residuals & prStdev; position; RF), and the measured evidence for each of the four questions |
 | 5. Engineer's assessment | Left for a person: results by turbine state, discussion, conclusions. Lists the limits of the data |
 | 6. Method and files | How each number was computed, and the input files |
 
@@ -240,15 +245,15 @@ Difference figures compare the same satellite over the same time bin at both sit
 | --- | --- |
 | Distance and bearing to the tower, hub height, rotor diameter | Draws the rotor on the sky and splits results into "behind the rotor" and the rest |
 | Turbine coordinates, hub height and rotor diameter (for US turbines, look them up in the US Wind Turbine Database) | Computes distance and bearing from the antenna's own logged position, then works as above |
-| Nothing | Finds the affected signals from the data: two-minute windows whose signal strength is modulated at a blade-like rate (0.2 to 2 Hz) that the reference receiver does not see. Reports the modulation rate, the implied rpm, and the direction on the sky where it clusters |
+| Nothing | Finds the affected signals from the data: two-minute windows whose signal strength is modulated at a blade-like rate (0.2 to 2 Hz) that the reference receiver does not see, rings them on the sky plots, and records the modulation rate, implied rpm and sky direction in `metrics.json` |
 
 The data-driven search runs in every mode, and on the baseline pair as a control (it should flag nothing there). A window must show a real spectral line, the windows must agree on one rate, and at least half must sit in one part of the sky. The report does not have a section on the search; its counts are in `metrics.json`. With no measurements, still note two things in the site file because they cost nothing: `turbine_state` (was it turning?) and `position_note` (roughly where you stood). The search needs the rotor to be turning and a 5 Hz or faster log; signals the turbine blocks without modulating are not caught by it.
 
-**Baseline.** Give both baseline files to get the "Baseline difference" column. A main-session difference is called attributable only when it is more than twice the baseline difference. Without a baseline the report says so and attributes nothing.
+**Baseline.** Give both baseline files to get the "Baseline difference" column. It shows how far the two units differ in the same place, not how far the two sites differ, so the report lists it beside each result and attributes nothing. For turbine stopped, running and stopped again, run the report once per state with `--window` and compare.
 
-**Output.** `turbine_gnss_report_<date>.docx`, `.pdf` and `.html`, a `figures` folder, and `metrics.json` with every number in the report. The text is generated from the data by fixed rules. Paragraphs marked `[Engineer]` need a person: interpretation, conclusions for the customer, and deviations. Appendices A and B show each receiver's own data (see below).
+**Output.** `turbine_gnss_report_<date>.docx`, `.pdf` and `.html`, a `figures` folder, and `metrics.json` with every number in the report. The text is generated from the data by fixed rules. Paragraphs marked `[Engineer]` need a person: interpretation, conclusions for the customer, and deviations. Parts 2 and 3 show each receiver's own data (see below).
 
-**One receiver.** Give only one main-session file (just `--footprint` or just `--reference`, or one file in the window) to get a single-receiver data report, `gnss_single_report_<date>`. It makes no comparison and draws no conclusion about a turbine. It covers the test record, data integrity with a count of every logged message against its configured rate, the metrics table, and figures of everything the receiver logged:
+**One receiver.** Give only one main-session file (just `--footprint` or just `--reference`, or one file in the window) to get a single-receiver data report, `gnss_single_report_<date>`. It makes no comparison and draws no conclusion about a turbine. It covers the test record (including the weekday, coordinates and nearest city), data integrity with a count of every logged message against its configured rate, the metrics table, low-elevation signal and cycle slips by compass direction, and figures of everything the receiver logged:
 
 - C/N0 along each satellite's sky track, and where cycle slips happened
 - C/N0 of every satellite against time, per band
@@ -280,17 +285,18 @@ The simulator writes real UBX frames with invented content. Its turbine effects 
 These are the things the simulator cannot prove:
 
 1. The receiver acknowledges the configuration and the read-back passes. If "MON-SPAN is not supported" appears, the firmware is older and the RF spectrum figure will be missing.
-2. Logging for 10 minutes shows 5 Hz, zero gaps and zero overruns. If the receiver is on a USB-serial bridge to UART1, confirm the link still works after the tool raises the speed to 460800 baud.
+2. Logging for 10 minutes over USB shows 5 Hz, zero gaps and zero overruns.
 3. Running the report tool on two bench files produces sensible C/N0, satellite counts and position scatter.
-4. Cycle slip counts and multipath values look plausible for an open-sky antenna. The slip detector counts carrier lock-time resets; the multipath metric uses dual-frequency code-minus-carrier combinations.
+4. Cycle slip counts and multipath values look plausible for an open-sky antenna. The slip detector uses the carrier lock timer; the multipath metric uses dual-frequency code-minus-carrier combinations.
 
 ## How the metrics are computed
 
 | Metric | Method |
 | --- | --- |
-| C/N0, signals tracked | RXM-RAWX, signals at or above 5 degrees elevation, split into the L1 band and the L2 band (L2C, L2OF, E5b, B2I) |
-| Cycle slips | A signal's lock time restarting between samples no more than 10 s apart |
-| Code multipath | MP1 and MP2 combinations, mean removed per continuous arc of at most 15 minutes, arcs under 30 s dropped |
+| C/N0, signals tracked | RXM-RAWX, signals at or above 5 degrees elevation, split into the L1 band and the L2 band (L2C, L2OF, E5b, B2I). A signal type that never had a valid carrier phase in the file is left out, and the report says so |
+| Cycle slips | Carrier lock lost between samples no more than 10 s apart: the lock timer went back, or is shorter than the time since the last sample |
+| Losses of lock | The same, for signals away for 10 s to 10 minutes |
+| Code multipath | MP1 and MP2 combinations, mean removed per continuous arc of at most 15 minutes, arcs under 30 s dropped. Given as RMS, which a few outliers can dominate, and as a typical value (1.4826 times the median size), which they do not |
 | Behind rotor / tower | Line of sight within the rotor disc's angular radius of the hub, or within the tower's width below the hub, from the entered or computed geometry. Rotor yaw is not modelled: the disc is treated as face-on. With no geometry, the modulated windows below are used as the affected set instead |
 | Blade modulation | Each satellite's L1 C/N0 is cut into two-minute windows. A window is a hit when its spectrum peaks between 0.2 and 2 Hz at more than 10 times the median and the reference receiver shows no such peak. A detection needs at least three hits agreeing in frequency within 20% |
 | Position, velocity | NAV-PVT against the reference coordinate; a static antenna's true velocity is zero |

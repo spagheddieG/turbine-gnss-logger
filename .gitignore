@@ -4,3 +4,5 @@ __pycache__/
 screenshots/
 demo_data/
 turbine_test_data/
+field_data/
+.DS_Store

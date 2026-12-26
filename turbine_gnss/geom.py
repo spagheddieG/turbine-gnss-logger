@@ -90,3 +90,27 @@ class Turbine:
         a = np.radians(self.rotor_ang)
         d = np.cos(a) * self.hub_vec + np.sin(a) * (np.outer(np.cos(b), perp) + np.outer(np.sin(b), up))
         return np.degrees(np.arctan2(d[:, 0], d[:, 1])) % 360, np.degrees(np.arcsin(np.clip(d[:, 2], -1, 1)))
+
+
+# City centers, to about 1 km. Built in so that no site coordinates go to an online map service.
+# ponytail: Ohio only; add a line here when testing elsewhere.
+CITIES = {
+    "Findlay, Ohio": (41.044, -83.650), "Lima, Ohio": (40.743, -84.105), "Bellefontaine, Ohio": (40.361, -83.760),
+    "Wapakoneta, Ohio": (40.568, -84.194), "Dayton, Ohio": (39.759, -84.192), "Riverside, Ohio": (39.780, -84.124),
+    "Beavercreek, Ohio": (39.709, -84.063), "Fairborn, Ohio": (39.821, -84.019), "Columbus, Ohio": (39.961, -82.999),
+    "Toledo, Ohio": (41.653, -83.538), "Cincinnati, Ohio": (39.103, -84.512), "Cleveland, Ohio": (41.499, -81.694),
+}
+
+
+def nearest_city(lat, lon, limit_km=60):
+    """The closest listed city, as 'Findlay, Ohio (about 4 km west of the center)', or a plain 'none' beyond limit_km."""
+    def offset(city):
+        e, n, _ = llh_to_enu(lat, lon, 0.0, (*CITIES[city], 0.0))
+        return float(e), float(n)
+    city = min(CITIES, key=lambda c: np.hypot(*offset(c)))
+    e, n = offset(city)
+    km = np.hypot(e, n) / 1000
+    if km > limit_km:
+        return f"none in the built-in city list within {limit_km} km"
+    way = ("north", "northeast", "east", "southeast", "south", "southwest", "west", "northwest")[round(np.degrees(np.arctan2(e, n)) / 45) % 8]
+    return f"{city} (about {km:.0f} km {way} of the center)" if km >= 1 else f"{city} (within 1 km of the center)"
